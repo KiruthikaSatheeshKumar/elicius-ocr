@@ -1,0 +1,11 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: logbook
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-logbook}
+      POSTGRES_DB: logbook
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+volumes:
+  pgdata:
