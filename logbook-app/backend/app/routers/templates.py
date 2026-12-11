@@ -43,7 +43,7 @@ def list_templates(user: User = Depends(current_user), db: Session = Depends(get
 
 
 @router.post("")
-def create(body: TemplateIn, user: User = Depends(require_roles("lead")), db: Session = Depends(get_db)):
+def create(body: TemplateIn, user: User = Depends(require_roles("lead", "member")), db: Session = Depends(get_db)):
     if not user.team_id:
         raise HTTPException(400, "You are not assigned to a team yet")
     t = Template(team_id=user.team_id, created_by=user.id)
@@ -59,12 +59,12 @@ def own(db, user, tid):
 
 
 @router.put("/{tid}")  # changes apply to new logbooks only; existing logbooks keep their own copy
-def update(tid: int, body: TemplateIn, user: User = Depends(require_roles("lead")), db: Session = Depends(get_db)):
+def update(tid: int, body: TemplateIn, user: User = Depends(require_roles("lead", "member")), db: Session = Depends(get_db)):
     t = own(db, user, tid); fill(t, body); db.commit()
     return out(t)
 
 
 @router.delete("/{tid}")
-def delete(tid: int, user: User = Depends(require_roles("lead")), db: Session = Depends(get_db)):
+def delete(tid: int, user: User = Depends(require_roles("lead", "member")), db: Session = Depends(get_db)):
     db.delete(own(db, user, tid)); db.commit()
     return {"detail": "Deleted"}
