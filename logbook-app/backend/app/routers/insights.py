@@ -123,7 +123,7 @@ def access_sql(user: User, p: dict) -> str:
     parts = ["v.owner_id = :uid",
              "EXISTS (SELECT 1 FROM logbook_shares s WHERE s.logbook_id = v.logbook_id AND "
              "(s.user_id = :uid OR (s.team_id IS NOT NULL AND s.team_id = :tid)))"]
-    if user.role == "team_head" and user.team_id:
+    if user.role == "lead" and user.team_id:
         parts.append("v.team_id = :tid")
     return "(" + " OR ".join(parts) + ")"
 

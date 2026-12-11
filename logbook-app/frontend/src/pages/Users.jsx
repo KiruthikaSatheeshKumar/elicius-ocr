@@ -25,7 +25,7 @@ export default function Users() {
           <input className="grow" placeholder="Username" value={nu.username} onChange={set("username")} required minLength={3} />
           <input className="grow" placeholder="Full name" value={nu.full_name} onChange={set("full_name")} required />
           <input className="grow" type="password" placeholder="Temporary password (8+)" value={nu.password} onChange={set("password")} required minLength={8} />
-          <select value={nu.role} onChange={set("role")}><option value="member">Team member</option><option value="team_head">Team head</option><option value="admin">Admin</option></select>
+          <select value={nu.role} onChange={set("role")}><option value="member">Team member</option><option value="lead">Team head</option><option value="admin">Admin</option></select>
           <select value={nu.team_id} onChange={set("team_id")}><option value="">No team</option>{teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select>
           <button className="primary">Create user</button>
         </div>
@@ -35,7 +35,7 @@ export default function Users() {
           <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Role</th><th>Team</th><th>Active</th></tr></thead>
           <tbody>{users.map((u) => (
             <tr key={u.id}><td>{u.full_name}</td><td>{u.username}</td><td>{u.email}</td>
-              <td><select value={u.role} onChange={(e) => patch(u, { role: e.target.value })}><option value="member">Team member</option><option value="team_head">Team head</option><option value="admin">Admin</option></select></td>
+              <td><select value={u.role} onChange={(e) => patch(u, { role: e.target.value })}><option value="member">Team member</option><option value="lead">Team head</option><option value="admin">Admin</option></select></td>
               <td><select value={u.team_id ?? ""} onChange={(e) => patch(u, { team_id: e.target.value ? Number(e.target.value) : null })}><option value="">No team</option>{teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></td>
               <td><input type="checkbox" aria-label="Active" checked={u.is_active} onChange={(e) => (e.target.checked || confirm(`Deactivate ${u.full_name}?`)) && patch(u, { is_active: e.target.checked })} /></td></tr>
           ))}</tbody>

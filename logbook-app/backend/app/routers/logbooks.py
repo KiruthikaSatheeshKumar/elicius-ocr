@@ -18,7 +18,7 @@ def level(user: User, lb: Logbook) -> int:
     if lb.owner_id == user.id:
         return 4
     best = 0
-    if user.role == "admin" or (user.role == "team_head" and lb.team_id and lb.team_id == user.team_id):
+    if user.role == "admin" or (user.role == "lead" and lb.team_id and lb.team_id == user.team_id):
         best = 1  # admins and team heads can view, never edit others' logbooks unless it is shared with them
     for s in lb.shares:
         if s.user_id == user.id or (s.team_id and s.team_id == user.team_id):
@@ -79,7 +79,7 @@ def list_logbooks(scope: str = "mine", q: str = "", user: User = Depends(current
         if user.role != "admin":
             raise HTTPException(403, "Admins only")
     elif scope == "team":
-        if user.role != "team_head":
+        if user.role != "lead":
             raise HTTPException(403, "Team heads only")
         query = query.filter(Logbook.team_id == user.team_id)
     elif scope == "shared":

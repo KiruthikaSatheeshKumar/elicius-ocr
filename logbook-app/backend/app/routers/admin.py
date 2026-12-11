@@ -6,7 +6,7 @@ from ..models import Team, User
 from .auth import user_out
 
 router = APIRouter(tags=["admin"])
-ROLES = {"admin", "team_head", "member"}
+ROLES = {"admin", "lead", "member"}
 
 
 @router.get("/users")

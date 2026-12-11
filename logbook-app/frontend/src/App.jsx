@@ -13,8 +13,8 @@ import Users from "./pages/Users.jsx";
 
 const MENUS = {
   admin: [["/users", "Manage Users"], ["/documents/all", "All Documents"], ["/documents/mine", "My Documents"], ["/insights", "Insights"], ["/password", "Change Password"]],
-  team_head: [["/documents/team", "All Team Documents"], ["/documents/mine", "My Documents"], ["/documents/shared", "Shared With Me"], ["/insights", "Insights"], ["/templates", "Templates"], ["/password", "Change Password"]],
-  member: [["/documents/mine", "My Documents"], ["/documents/shared", "Shared With Me"], ["/insights", "Insights"], ["/password", "Change Password"]],
+  lead: [["/documents/team", "All Team Documents"], ["/documents/mine", "My Documents"], ["/documents/shared", "Shared With Me"], ["/insights", "Insights"], ["/templates", "Templates"], ["/password", "Change Password"]],
+  member: [["/documents/mine", "My Documents"], ["/documents/shared", "Shared With Me"], ["/insights", "Insights"], ["/templates", "Templates"], ["/password", "Change Password"]],
 };
 
 export default function App() {
@@ -60,7 +60,7 @@ export default function App() {
           <Route path="/scan" element={<Scan />} />
           <Route path="/insights" element={<Insights />} />
           <Route path="/documents/:scope" element={<Documents user={user} />} />
-          <Route path="/templates" element={user.role === "team_head" ? <Templates /> : <Navigate to="/" />} />
+          <Route path="/templates" element={(user.role === "lead" || user.role === "member") ? <Templates /> : <Navigate to="/" />} />
           <Route path="/users" element={user.role === "admin" ? <Users /> : <Navigate to="/" />} />
           <Route path="/password" element={<Password />} />
           <Route path="*" element={<Navigate to="/" />} />
