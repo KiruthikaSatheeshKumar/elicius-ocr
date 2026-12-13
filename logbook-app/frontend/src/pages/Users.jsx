@@ -1,46 +1,50 @@
 import { useEffect, useState } from "react";
+import { Button, Card, Form, Input, Select, Space, Switch, Table } from "antd";
 import { api } from "../api";
+import { ErrorAlert, useConfirm } from "../ui";
+
+const ROLES = [{ value: "member", label: "Team member" }, { value: "lead", label: "Team head" }, { value: "admin", label: "Admin" }];
 
 export default function Users() {
-  const [users, setUsers] = useState([]); const [teams, setTeams] = useState([]); const [err, setErr] = useState("");
-  const [nu, setNu] = useState({ email: "", username: "", full_name: "", password: "", role: "member", team_id: "" }); const [team, setTeam] = useState("");
+  const [users, setUsers] = useState([]); const [teams, setTeams] = useState([]); const [err, setErr] = useState(""); const [team, setTeam] = useState("");
+  const [form] = Form.useForm(); const confirm = useConfirm();
   const load = () => Promise.all([api("/users"), api("/teams")]).then(([u, t]) => { setUsers(u); setTeams(t); }).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, []);
   const act = async (fn) => { setErr(""); try { await fn(); await load(); } catch (x) { setErr(x.message); } };
   const patch = (u, body) => act(() => api(`/users/${u.id}`, { method: "PATCH", body }));
-  const set = (k) => (e) => setNu({ ...nu, [k]: e.target.value });
+  const teamOpts = [{ value: 0, label: "No team" }, ...teams.map((t) => ({ value: t.id, label: t.name }))];
+
+  const columns = [
+    { title: "Name", dataIndex: "full_name" }, { title: "Username", dataIndex: "username" }, { title: "Email", dataIndex: "email" },
+    { title: "Role", render: (_, u) => <Select value={u.role} options={ROLES} onChange={(role) => patch(u, { role })} className="w-36" /> },
+    { title: "Team", render: (_, u) => <Select value={u.team_id ?? 0} options={teamOpts} onChange={(v) => patch(u, { team_id: v || null })} className="w-40" /> },
+    { title: "Active", render: (_, u) => <Switch checked={u.is_active} aria-label="Active" onChange={async (on) => { if (on || await confirm(`Deactivate ${u.full_name}?`)) patch(u, { is_active: on }); }} /> },
+  ];
   return (
     <>
       <h1>Manage Users</h1>
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="panel">
-        <strong>Create team</strong>
-        <div className="row"><input className="grow" placeholder="Team name" value={team} onChange={(e) => setTeam(e.target.value)} />
-          <button disabled={!team.trim()} onClick={() => act(async () => { await api("/teams", { method: "POST", body: { name: team } }); setTeam(""); })}>Create team</button></div>
-      </div>
-      <form className="panel" onSubmit={(e) => { e.preventDefault(); act(async () => { await api("/users", { method: "POST", body: { ...nu, team_id: nu.team_id ? Number(nu.team_id) : null } }); setNu({ email: "", username: "", full_name: "", password: "", role: "member", team_id: "" }); }); }}>
-        <strong>Create user</strong>
-        <div className="row">
-          <input className="grow" type="email" placeholder="Email" value={nu.email} onChange={set("email")} required />
-          <input className="grow" placeholder="Username" value={nu.username} onChange={set("username")} required minLength={3} />
-          <input className="grow" placeholder="Full name" value={nu.full_name} onChange={set("full_name")} required />
-          <input className="grow" type="password" placeholder="Temporary password (8+)" value={nu.password} onChange={set("password")} required minLength={8} />
-          <select value={nu.role} onChange={set("role")}><option value="member">Team member</option><option value="lead">Team head</option><option value="admin">Admin</option></select>
-          <select value={nu.team_id} onChange={set("team_id")}><option value="">No team</option>{teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select>
-          <button className="primary">Create user</button>
-        </div>
-      </form>
-      <div className="panel" style={{ overflow: "auto" }}>
-        <table className="list">
-          <thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Role</th><th>Team</th><th>Active</th></tr></thead>
-          <tbody>{users.map((u) => (
-            <tr key={u.id}><td>{u.full_name}</td><td>{u.username}</td><td>{u.email}</td>
-              <td><select value={u.role} onChange={(e) => patch(u, { role: e.target.value })}><option value="member">Team member</option><option value="lead">Team head</option><option value="admin">Admin</option></select></td>
-              <td><select value={u.team_id ?? ""} onChange={(e) => patch(u, { team_id: e.target.value ? Number(e.target.value) : null })}><option value="">No team</option>{teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></td>
-              <td><input type="checkbox" aria-label="Active" checked={u.is_active} onChange={(e) => (e.target.checked || confirm(`Deactivate ${u.full_name}?`)) && patch(u, { is_active: e.target.checked })} /></td></tr>
-          ))}</tbody>
-        </table>
-      </div>
+      <ErrorAlert error={err} />
+      <Card title="Create team" className="mb-5">
+        <Space.Compact className="w-full max-w-lg">
+          <Input size="large" placeholder="Team name" value={team} onChange={(e) => setTeam(e.target.value)} onPressEnter={() => team.trim() && act(async () => { await api("/teams", { method: "POST", body: { name: team } }); setTeam(""); })} />
+          <Button size="large" type="primary" disabled={!team.trim()} onClick={() => act(async () => { await api("/teams", { method: "POST", body: { name: team } }); setTeam(""); })}>Create team</Button>
+        </Space.Compact>
+      </Card>
+      <Card title="Create user" className="mb-5">
+        <Form form={form} layout="vertical" initialValues={{ role: "member", team_id: 0 }} requiredMark={false}
+          onFinish={(v) => act(async () => { await api("/users", { method: "POST", body: { ...v, team_id: v.team_id || null } }); form.resetFields(); })}>
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-x-4">
+            <Form.Item name="email" label="Email" rules={[{ required: true, type: "email" }]}><Input /></Form.Item>
+            <Form.Item name="username" label="Username" rules={[{ required: true, min: 3 }]}><Input /></Form.Item>
+            <Form.Item name="full_name" label="Full name" rules={[{ required: true }]}><Input /></Form.Item>
+            <Form.Item name="password" label="Temporary password (8+)" rules={[{ required: true, min: 8 }]}><Input.Password /></Form.Item>
+            <Form.Item name="role" label="Role"><Select options={ROLES} /></Form.Item>
+            <Form.Item name="team_id" label="Team"><Select options={teamOpts} /></Form.Item>
+          </div>
+          <Button type="primary" htmlType="submit">Create user</Button>
+        </Form>
+      </Card>
+      <div className="panel !p-0 overflow-hidden"><Table rowKey="id" columns={columns} dataSource={users} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: true }} /></div>
     </>
   );
 }

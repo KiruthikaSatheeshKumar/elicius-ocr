@@ -24,11 +24,3 @@ export async function download(file) {
   a.href = URL.createObjectURL(await res.blob()); a.download = file.filename; a.click();
   URL.revokeObjectURL(a.href);
 }
-
-export async function downloadPost(path, body, filename) {
-  const res = await fetch("/api" + path, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` }, body: JSON.stringify(body) });
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "Export failed");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(await res.blob()); a.download = filename; a.click();
-  URL.revokeObjectURL(a.href);
-}

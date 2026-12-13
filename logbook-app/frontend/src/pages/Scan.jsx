@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { Button, Card, Input, Space, Table, Tabs, Upload } from "antd";
+import { CameraOutlined, CloseOutlined, FileExcelOutlined, FilePdfOutlined, PlusOutlined } from "@ant-design/icons";
 import { api } from "../api";
+import { ErrorAlert, Loading, StatusTag } from "../ui";
 
 function Review({ jobId, onDone }) {
   const nav = useNavigate();
   const [tables, setTables] = useState(null); const [tab, setTab] = useState(0); const [title, setTitle] = useState(""); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
   useEffect(() => { api(`/scan/${jobId}`).then((j) => setTables(j.preview.tables)).catch((e) => setErr(e.message)); }, [jobId]);
-  if (!tables) return <p className={err ? "error" : ""}>{err || "Loading…"}</p>;
+  if (!tables) return err ? <ErrorAlert error={err} /> : <Loading />;
   const t = tables[tab], gc = t.group_col;
   const patch = (fn) => setTables(tables.map((x, i) => (i === tab ? fn(structuredClone(x)) : x)));
   const verify = async () => {
@@ -18,26 +21,28 @@ function Review({ jobId, onDone }) {
     <div className="panel">
       <h2>Check the extracted data</h2>
       <p>Fix any mistakes in the headers and cells, then confirm. Nothing is saved as a logbook until you do.</p>
-      <div className="tabs">{tables.map((x, i) => <button key={i} className={i === tab ? "on" : ""} onClick={() => setTab(i)}>{x.name}</button>)}</div>
+      <Tabs activeKey={String(tab)} onChange={(k) => setTab(Number(k))} items={tables.map((x, i) => ({ key: String(i), label: x.name }))} />
       <div className="sheet-wrap"><table className="xl" style={{ width: Math.max(600, t.columns.length * 160 + 44) }}>
         <thead><tr style={{ height: 40 }}>{t.columns.map((h, c) => <th key={c} style={{ background: "#4472C4" }}><input style={{ color: "#fff", fontWeight: 700 }} aria-label="Header" value={h} onChange={(e) => patch((x) => { x.columns[c] = e.target.value; return x; })} /></th>)}<th style={{ border: 0 }} /></tr></thead>
         <tbody>{t.rows.map((r, i) => (
           <tr key={i} style={{ background: i % 2 ? "#D9E1F2" : "#fff" }}>
             {r.cells.map((v, c) => <td key={c}><input value={c === gc ? r.group ?? "" : v} onChange={(e) => patch((x) => { if (c === gc) x.rows[i].group = e.target.value; else x.rows[i].cells[c] = e.target.value; return x; })} /></td>)}
-            <td className="x"><button className="danger" aria-label="Delete row" onClick={() => patch((x) => { x.rows.splice(i, 1); return x; })}>✕</button></td>
+            <td className="x"><Button type="text" danger size="small" icon={<CloseOutlined />} aria-label="Delete row" onClick={() => patch((x) => { x.rows.splice(i, 1); return x; })} /></td>
           </tr>))}
         </tbody></table></div>
-      <div className="row"><button onClick={() => patch((x) => { x.rows.push({ group: gc != null ? "" : null, cells: x.columns.map(() => "") }); return x; })}>Add row</button>
-        <button className="danger" disabled={tables.length < 2} onClick={() => { setTables(tables.filter((_, i) => i !== tab)); setTab(0); }}>Discard this table</button></div>
-      <label>Logbook title</label><input value={title} onChange={(e) => setTitle(e.target.value)} />
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="row"><button className="primary" disabled={busy || !title.trim()} onClick={verify}>{busy ? "Saving…" : "I have checked it - save logbook"}</button><button onClick={onDone}>Cancel</button></div>
+      <Space className="my-3">
+        <Button icon={<PlusOutlined />} onClick={() => patch((x) => { x.rows.push({ group: gc != null ? "" : null, cells: x.columns.map(() => "") }); return x; })}>Add row</Button>
+        <Button danger disabled={tables.length < 2} onClick={() => { setTables(tables.filter((_, i) => i !== tab)); setTab(0); }}>Discard this table</Button>
+      </Space>
+      <label>Logbook title</label><Input size="large" value={title} onChange={(e) => setTitle(e.target.value)} className="mb-4" />
+      <ErrorAlert error={err} />
+      <Space><Button type="primary" loading={busy} disabled={!title.trim()} onClick={verify}>I have checked it - save logbook</Button><Button onClick={onDone}>Cancel</Button></Space>
     </div>
   );
 }
 
 export default function Scan() {
-  const nav = useNavigate();
+  const nav = useNavigate(); const camera = useRef(null);
   const [jobs, setJobs] = useState([]); const [pages, setPages] = useState([]); const [review, setReview] = useState(null); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
   const load = useCallback(() => api("/scan").then(setJobs).catch((e) => setErr(e.message)), []);
   useEffect(() => { load(); }, [load]);
@@ -54,34 +59,39 @@ export default function Scan() {
   };
   const retry = async (j) => { try { await api(`/scan/${j.id}/retry`, { method: "POST" }); load(); } catch (x) { setErr(x.message); } };
   const label = { camera: "Camera pages", pdf: "PDF", excel: "Excel" };
+  const upload = (type, accept, icon, text) => (
+    <Upload.Dragger accept={accept} showUploadList={false} disabled={busy} multiple={false} beforeUpload={(f) => { send(type, [f]); return false; }}>
+      <p className="text-4xl text-brand-600">{icon}</p><p>{text}</p>
+    </Upload.Dragger>
+  );
 
   if (review) return <Review jobId={review} onDone={() => { setReview(null); load(); }} />;
+  const columns = [
+    { title: "Scan", render: (_, j) => `${label[j.input_type]} (${j.pages})` },
+    { title: "Created", render: (_, j) => new Date(j.created_at + "Z").toLocaleString() },
+    { title: "Status", render: (_, j) => <Space><StatusTag value={j.status} />{j.error && <small className="error">{j.error}</small>}</Space> },
+    { title: "", render: (_, j) => <Space>
+      {j.status === "completed" && !j.logbook_id && <Button type="primary" size="small" onClick={() => setReview(j.id)}>Review and verify</Button>}
+      {j.logbook_id && <Button size="small" onClick={() => nav(`/entry/${j.logbook_id}`)}>Open logbook</Button>}
+      {j.status === "failed" && <Button size="small" onClick={() => retry(j)}>Retry</Button>}</Space> },
+  ];
   return (
     <>
       <h1>Scan Logbook</h1>
-      <div className="big-actions">
-        <div className="panel"><h2>Camera</h2><p>Photograph each page. Add as many pages as you need.</p>
-          <input type="file" accept="image/*" capture="environment" disabled={busy} onChange={(e) => { setPages([...pages, ...e.target.files]); e.target.value = ""; }} />
-          <div className="row">{pages.length > 0 && <><span>{pages.length} page{pages.length > 1 ? "s" : ""} ready</span>
-            <button className="primary" disabled={busy} onClick={() => send("camera", pages)}>Read pages</button><button onClick={() => setPages([])}>Clear</button></>}</div></div>
-        <div className="panel"><h2>Upload PDF</h2><p>Text and tables are extracted; scanned pages use OCR.</p>
-          <input type="file" accept=".pdf" disabled={busy} onChange={(e) => { e.target.files[0] && send("pdf", [e.target.files[0]]); e.target.value = ""; }} /></div>
-        <div className="panel"><h2>Upload Excel</h2><p>Read directly, including merged group cells. No OCR.</p>
-          <input type="file" accept=".xlsx,.xlsm" disabled={busy} onChange={(e) => { e.target.files[0] && send("excel", [e.target.files[0]]); e.target.value = ""; }} /></div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-5 mb-5">
+        <Card title="Camera"><p>Photograph each page. Add as many pages as you need.</p>
+          <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={(e) => { setPages([...pages, ...e.target.files]); e.target.value = ""; }} />
+          <Space wrap>
+            <Button icon={<CameraOutlined />} disabled={busy} onClick={() => camera.current.click()}>Add page</Button>
+            {pages.length > 0 && <><span>{pages.length} page{pages.length > 1 ? "s" : ""} ready</span>
+              <Button type="primary" loading={busy} onClick={() => send("camera", pages)}>Read pages</Button><Button onClick={() => setPages([])}>Clear</Button></>}
+          </Space></Card>
+        <Card title="Upload PDF"><p>Text and tables are extracted; scanned pages use OCR.</p>{upload("pdf", ".pdf", <FilePdfOutlined />, "Click or drop a PDF")}</Card>
+        <Card title="Upload Excel"><p>Read directly, including merged group cells. No OCR.</p>{upload("excel", ".xlsx,.xlsm", <FileExcelOutlined />, "Click or drop an Excel file")}</Card>
       </div>
-      {err && <p className="error" role="alert">{err}</p>}
+      <ErrorAlert error={err} />
       <h2>Scan jobs</h2>
-      {jobs.length === 0 ? <p>No scans yet.</p> : (
-        <div className="panel" style={{ overflow: "auto" }}><table className="list"><tbody>
-          {jobs.map((j) => (
-            <tr key={j.id}><td>{label[j.input_type]} ({j.pages})</td><td>{new Date(j.created_at + "Z").toLocaleString()}</td>
-              <td><span className={`tag ${j.status}`}>{j.status}</span> {j.error && <small className="error">{j.error}</small>}</td>
-              <td>{j.status === "completed" && !j.logbook_id && <button className="primary small" onClick={() => setReview(j.id)}>Review and verify</button>}
-                {j.logbook_id && <button className="small" onClick={() => nav(`/entry/${j.logbook_id}`)}>Open logbook</button>}
-                {j.status === "failed" && <button className="small" onClick={() => retry(j)}>Retry</button>}</td></tr>
-          ))}
-        </tbody></table></div>
-      )}
+      <div className="panel !p-0 overflow-hidden"><Table rowKey="id" columns={columns} dataSource={jobs} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: true }} locale={{ emptyText: "No scans yet." }} /></div>
     </>
   );
 }

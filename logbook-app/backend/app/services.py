@@ -16,14 +16,22 @@ DEFAULT = {
 }
 
 
+COLUMN_TYPES = ("text", "dropdown", "checkbox")
+CHECKED = "true"  # value stored in a checkbox cell; unchecked cells are simply empty
+
+
 def norm_config(cfg: dict | None) -> dict:
     out = copy.deepcopy(DEFAULT)
     for k, v in (cfg or {}).items():
         out[k] = {**out[k], **v} if isinstance(v, dict) and isinstance(out.get(k), dict) else v
     cols = []
     for c in out["columns"]:
-        cols.append({"key": c.get("key") or uuid.uuid4().hex[:8], "name": str(c.get("name", "")).strip() or "Column",
-                     "width": int(c.get("width") or 160)})
+        kind = c.get("type") if c.get("type") in COLUMN_TYPES else "text"
+        col = {"key": c.get("key") or uuid.uuid4().hex[:8], "name": str(c.get("name", "")).strip() or "Column",
+               "width": int(c.get("width") or 160), "type": kind}
+        if kind == "dropdown":  # unique, non-empty choices in the order given
+            col["options"] = list(dict.fromkeys(str(o).strip() for o in c.get("options") or [] if str(o).strip()))
+        cols.append(col)
     out["columns"] = cols
     if out["group_key"] not in [c["key"] for c in cols]:
         out["group_key"] = None
@@ -55,6 +63,7 @@ def layout(table):
         else:
             pal, fill = None, cfg["body"]["band"][i % 2]
         vals = [(r.data or {}).get(k, "") for k in keys]
+        vals = [("Yes" if v == CHECKED else "") if c.get("type") == "checkbox" else v for v, c in zip(vals, cfg["columns"])]
         if gi is not None:
             vals[gi] = r.group_label or ""
         out.append({"vals": vals, "fill": fill, "label_fill": pal["label"] if pal else None, "first": first})

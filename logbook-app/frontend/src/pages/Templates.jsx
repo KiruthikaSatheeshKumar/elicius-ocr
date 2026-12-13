@@ -1,10 +1,16 @@
 import { useEffect, useState } from "react";
+import { Button, Card, Input, InputNumber, Select, Space, Table } from "antd";
+import { ArrowLeftOutlined, ArrowRightOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { api } from "../api";
 import Sheet, { DEFAULT_CONFIG, initialRows } from "../components/Sheet.jsx";
+import { ColorField, ErrorAlert, Loading, useConfirm } from "../ui";
+import { Alert } from "antd";
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const newTable = () => ({ name: "New table", config: { ...structuredClone(DEFAULT_CONFIG), columns: [{ key: uid(), name: "Column 1", width: 160 }] } });
-const Color = ({ label, v, set }) => <label style={{ margin: 0 }}>{label} <input type="color" value={v} onChange={(e) => set(e.target.value)} /></label>;
+const Num = ({ label, ...p }) => <span className="inline-flex items-center gap-2 text-sm">{label}<InputNumber className="w-24" {...p} /></span>;
+const TYPES = [{ value: "text", label: "Text" }, { value: "dropdown", label: "Dropdown" }, { value: "checkbox", label: "Checkbox" }];
+const ALIGN = ["center", "left", "right"].map((value) => ({ value }));
 
 function TableEditor({ t, onChange, onRemove, canRemove }) {
   const c = t.config;
@@ -14,50 +20,52 @@ function TableEditor({ t, onChange, onRemove, canRemove }) {
   const move = (i, d) => { const a = [...c.columns]; [a[i], a[i + d]] = [a[i + d], a[i]]; cfg({ columns: a }); };
   const pal = (i, patch) => cfg({ groups: c.groups.map((g, j) => (j === i ? { ...g, ...patch } : g)) });
   return (
-    <div className="panel">
-      <div className="row"><input className="grow" aria-label="Table name" value={t.name} onChange={(e) => onChange({ ...t, name: e.target.value })} />
-        {canRemove && <button className="danger" onClick={onRemove}>Remove table</button>}</div>
+    <Card className="mb-5" title={<Input aria-label="Table name" value={t.name} onChange={(e) => onChange({ ...t, name: e.target.value })} />} extra={canRemove && <Button danger onClick={onRemove}>Remove table</Button>}>
       <h2>Columns (fixed for members)</h2>
-      {c.columns.map((x, i) => (
-        <div className="row" key={x.key}>
-          <input className="grow" aria-label="Column name" value={x.name} onChange={(e) => col(i, { name: e.target.value })} />
-          <input style={{ width: 90 }} type="number" min="60" aria-label="Width in pixels" value={x.width} onChange={(e) => col(i, { width: Number(e.target.value) })} />
-          <button className="small" disabled={i === 0} onClick={() => move(i, -1)} aria-label="Move left">←</button>
-          <button className="small" disabled={i === c.columns.length - 1} onClick={() => move(i, 1)} aria-label="Move right">→</button>
-          <button className="small danger" disabled={c.columns.length === 1} onClick={() => cfg({ columns: c.columns.filter((_, j) => j !== i), group_key: c.group_key === x.key ? null : c.group_key })}>Remove</button>
-        </div>
-      ))}
-      <button onClick={() => cfg({ columns: [...c.columns, { key: uid(), name: `Column ${c.columns.length + 1}`, width: 160 }] })}>Add column</button>
+      <Space direction="vertical" className="w-full">
+        {c.columns.map((x, i) => (
+          <div className="flex gap-2 items-center flex-wrap" key={x.key}>
+            <Input className="flex-1 min-w-[160px]" aria-label="Column name" value={x.name} onChange={(e) => col(i, { name: e.target.value })} />
+            <Select className="w-32" aria-label="Column type" value={x.type || "text"} options={TYPES} onChange={(type) => col(i, { type, options: type === "dropdown" ? x.options || [] : undefined })} />
+            {x.type === "dropdown" && <Select mode="tags" className="flex-1 min-w-[200px]" aria-label="Dropdown options" placeholder="Type an option and press Enter" tokenSeparators={[","]} open={false} value={x.options || []} onChange={(options) => col(i, { options })} />}
+            <InputNumber className="w-24" min={60} aria-label="Width in pixels" value={x.width} onChange={(v) => col(i, { width: v ?? 60 })} />
+            <Button icon={<ArrowLeftOutlined />} disabled={i === 0} onClick={() => move(i, -1)} aria-label="Move left" />
+            <Button icon={<ArrowRightOutlined />} disabled={i === c.columns.length - 1} onClick={() => move(i, 1)} aria-label="Move right" />
+            <Button danger icon={<DeleteOutlined />} disabled={c.columns.length === 1} onClick={() => cfg({ columns: c.columns.filter((_, j) => j !== i), group_key: c.group_key === x.key ? null : c.group_key })}>Remove</Button>
+          </div>
+        ))}
+        <Button icon={<PlusOutlined />} onClick={() => cfg({ columns: [...c.columns, { key: uid(), name: `Column ${c.columns.length + 1}`, width: 160 }] })}>Add column</Button>
+      </Space>
       <h2>Rows</h2>
-      <div className="row">
-        <label style={{ margin: 0 }}>Merged group column{" "}
-          <select value={c.group_key || ""} onChange={(e) => cfg({ group_key: e.target.value || null })}>
-            <option value="">None</option>{c.columns.map((x) => <option key={x.key} value={x.key}>{x.name}</option>)}</select></label>
+      <div className="flex gap-3 items-center flex-wrap">
+        <span className="inline-flex items-center gap-2 text-sm">Merged group column
+          <Select className="w-44" value={c.group_key || ""} onChange={(v) => cfg({ group_key: v || null })} options={[{ value: "", label: "None" }, ...c.columns.filter((x) => (x.type || "text") === "text").map((x) => ({ value: x.key, label: x.name }))]} /></span>
         {c.group_key ? (<>
-          <input className="grow" aria-label="Initial groups" placeholder="Groups, comma separated" value={c.initial.groups.join(", ")} onChange={(e) => nested("initial", { groups: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
-          <label style={{ margin: 0 }}>Rows per group <input style={{ width: 80 }} type="number" min="1" value={c.initial.rows_per_group} onChange={(e) => nested("initial", { rows_per_group: Math.max(1, Number(e.target.value)) })} /></label>
-        </>) : <label style={{ margin: 0 }}>Starting rows <input style={{ width: 80 }} type="number" min="1" value={c.initial.rows} onChange={(e) => nested("initial", { rows: Math.max(1, Number(e.target.value)) })} /></label>}
+          <Input className="flex-1 min-w-[200px]" aria-label="Initial groups" placeholder="Groups, comma separated" value={c.initial.groups.join(", ")} onChange={(e) => nested("initial", { groups: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
+          <Num label="Rows per group" min={1} value={c.initial.rows_per_group} onChange={(v) => nested("initial", { rows_per_group: Math.max(1, v || 1) })} />
+        </>) : <Num label="Starting rows" min={1} value={c.initial.rows} onChange={(v) => nested("initial", { rows: Math.max(1, v || 1) })} />}
       </div>
       <h2>Formatting</h2>
-      <div className="row">
-        <Color label="Header" v={c.header.bg} set={(v) => nested("header", { bg: v })} /><Color label="Header text" v={c.header.color} set={(v) => nested("header", { color: v })} />
-        {!c.group_key && <><Color label="Row colour 1" v={c.body.band[0]} set={(v) => nested("body", { band: [v, c.body.band[1]] })} /><Color label="Row colour 2" v={c.body.band[1]} set={(v) => nested("body", { band: [c.body.band[0], v] })} /></>}
-        {c.group_key && c.groups.map((g, i) => <span key={i} className="row" style={{ margin: 0 }}><Color label={`Group ${i + 1} label`} v={g.label} set={(v) => pal(i, { label: v })} /><Color label="rows" v={g.band} set={(v) => pal(i, { band: v })} /></span>)}
+      <div className="flex gap-4 items-center flex-wrap mb-3">
+        <ColorField label="Header" value={c.header.bg} onChange={(v) => nested("header", { bg: v })} /><ColorField label="Header text" value={c.header.color} onChange={(v) => nested("header", { color: v })} />
+        {!c.group_key && <><ColorField label="Row colour 1" value={c.body.band[0]} onChange={(v) => nested("body", { band: [v, c.body.band[1]] })} /><ColorField label="Row colour 2" value={c.body.band[1]} onChange={(v) => nested("body", { band: [c.body.band[0], v] })} /></>}
+        {c.group_key && c.groups.map((g, i) => <span key={i} className="inline-flex gap-3"><ColorField label={`Group ${i + 1} label`} value={g.label} onChange={(v) => pal(i, { label: v })} /><ColorField label="rows" value={g.band} onChange={(v) => pal(i, { band: v })} /></span>)}
       </div>
-      <div className="row">
-        <label style={{ margin: 0 }}>Header height <input style={{ width: 80 }} type="number" value={c.header.height} onChange={(e) => nested("header", { height: Number(e.target.value) })} /></label>
-        <label style={{ margin: 0 }}>Row height <input style={{ width: 80 }} type="number" value={c.body.height} onChange={(e) => nested("body", { height: Number(e.target.value) })} /></label>
-        <label style={{ margin: 0 }}>Font size <input style={{ width: 80 }} type="number" value={c.font.size} onChange={(e) => nested("font", { size: Number(e.target.value) })} /></label>
-        <label style={{ margin: 0 }}>Align <select value={c.align} onChange={(e) => cfg({ align: e.target.value })}><option>center</option><option>left</option><option>right</option></select></label>
+      <div className="flex gap-4 items-center flex-wrap">
+        <Num label="Header height" value={c.header.height} onChange={(v) => nested("header", { height: v || 0 })} />
+        <Num label="Row height" value={c.body.height} onChange={(v) => nested("body", { height: v || 0 })} />
+        <Num label="Font size" value={c.font.size} onChange={(v) => nested("font", { size: v || 0 })} />
+        <span className="inline-flex items-center gap-2 text-sm">Align <Select className="w-28" value={c.align} options={ALIGN} onChange={(v) => cfg({ align: v })} /></span>
       </div>
       <h2>Preview</h2>
       <Sheet cfg={c} rows={initialRows(c).slice(0, 8)} onChange={null} />
-    </div>
+    </Card>
   );
 }
 
 export default function Templates() {
   const [list, setList] = useState(null); const [ed, setEd] = useState(null); const [err, setErr] = useState(""); const [msg, setMsg] = useState("");
+  const confirm = useConfirm();
   const load = () => api("/templates").then(setList).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, []);
   const save = async () => {
@@ -68,30 +76,29 @@ export default function Templates() {
       setEd(null); setMsg("Template saved. It applies to new logbooks only."); load();
     } catch (x) { setErr(x.message); }
   };
-  const remove = async (t) => { if (confirm(`Delete template "${t.name}"? Existing logbooks are not affected.`)) { await api(`/templates/${t.id}`, { method: "DELETE" }); load(); } };
+  const remove = async (t) => { if (await confirm(`Delete template "${t.name}"? Existing logbooks are not affected.`)) { await api(`/templates/${t.id}`, { method: "DELETE" }); load(); } };
 
   if (ed) return (
     <>
       <h1>{ed.id ? "Edit template" : "New template"}</h1>
-      <label>Template name</label><input value={ed.name} onChange={(e) => setEd({ ...ed, name: e.target.value })} />
+      <label>Template name</label><Input size="large" className="mb-4" value={ed.name} onChange={(e) => setEd({ ...ed, name: e.target.value })} />
       {ed.tables.map((t, i) => <TableEditor key={i} t={t} canRemove={ed.tables.length > 1} onRemove={() => setEd({ ...ed, tables: ed.tables.filter((_, j) => j !== i) })} onChange={(n) => setEd({ ...ed, tables: ed.tables.map((x, j) => (j === i ? n : x)) })} />)}
-      <div className="row"><button onClick={() => setEd({ ...ed, tables: [...ed.tables, newTable()] })}>Add table</button></div>
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="row"><button className="primary" onClick={save}>Save template</button><button onClick={() => { setEd(null); setErr(""); }}>Cancel</button></div>
+      <Button icon={<PlusOutlined />} className="mb-4" onClick={() => setEd({ ...ed, tables: [...ed.tables, newTable()] })}>Add table</Button>
+      <ErrorAlert error={err} />
+      <Space><Button type="primary" onClick={save}>Save template</Button><Button onClick={() => { setEd(null); setErr(""); }}>Cancel</Button></Space>
     </>
   );
   return (
     <>
       <h1>Templates</h1>
-      <div className="row"><button className="primary" onClick={() => setEd({ id: null, name: "", tables: [newTable()] })}>Create template</button></div>
-      {err && <p className="error">{err}</p>}{msg && <p className="ok">{msg}</p>}
-      {!list ? <p>Loading…</p> : list.length === 0 ? <p>No templates yet. Create one so your team can use it in Excel Entry.</p> : (
-        <div className="panel"><table className="list"><tbody>
-          {list.map((t) => (
-            <tr key={t.id}><td>{t.name}</td><td>{t.tables.length} table{t.tables.length > 1 ? "s" : ""}</td>
-              <td><div className="row"><button onClick={() => setEd(structuredClone(t))}>Edit</button><button className="danger" onClick={() => remove(t)}>Delete</button></div></td></tr>
-          ))}
-        </tbody></table></div>
+      <Button type="primary" icon={<PlusOutlined />} className="mb-4" onClick={() => setEd({ id: null, name: "", tables: [newTable()] })}>Create template</Button>
+      <ErrorAlert error={err} />{msg && <Alert type="success" showIcon message={msg} className="mb-4" />}
+      {!list ? <Loading /> : (
+        <div className="panel !p-0 overflow-hidden">
+          <Table rowKey="id" showHeader={false} dataSource={list} pagination={false} locale={{ emptyText: "No templates yet. Create one so your team can use it in Excel Entry." }}
+            columns={[{ dataIndex: "name" }, { render: (_, t) => `${t.tables.length} table${t.tables.length > 1 ? "s" : ""}` },
+              { align: "right", render: (_, t) => <Space><Button onClick={() => setEd(structuredClone(t))}>Edit</Button><Button danger onClick={() => remove(t)}>Delete</Button></Space> }]} />
+        </div>
       )}
     </>
   );

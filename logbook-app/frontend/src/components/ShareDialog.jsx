@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
+import { Alert, Button, Modal, Popconfirm, Select, Skeleton, Space } from "antd";
 import { api } from "../api";
 
-const PERMS = [["viewer", "Viewer - can view"], ["contributor", "Contributor - can add rows"], ["editor", "Editor - can edit and delete rows"]];
+const PERMS = [["viewer", "Viewer - can view"], ["contributor", "Contributor - can add rows"], ["editor", "Editor - can edit and delete rows"]].map(([value, label]) => ({ value, label }));
 
 export default function ShareDialog({ logbook, user, onClose }) {
   const [people, setPeople] = useState([]); const [shares, setShares] = useState(null);
-  const [pick, setPick] = useState(""); const [perm, setPerm] = useState("viewer"); const [err, setErr] = useState("");
+  const [pick, setPick] = useState(null); const [perm, setPerm] = useState("viewer"); const [err, setErr] = useState("");
   useEffect(() => {
     Promise.all([api("/directory"), api(`/logbooks/${logbook.id}/shares`)]).then(([p, s]) => { setPeople(p); setShares(s); }).catch((e) => setErr(e.message));
   }, [logbook.id]);
@@ -16,37 +17,36 @@ export default function ShareDialog({ logbook, user, onClose }) {
   };
   const update = (i, patch) => setShares(shares.map((s, j) => (j === i ? { ...s, ...patch } : s)));
   const hasTeam = shares?.some((s) => s.team);
+  const options = shares ? [
+    ...people.filter((p) => !shares.some((s) => s.user_id === p.id)).map((p) => ({ value: p.id, label: `${p.full_name} (${p.role.replace("_", " ")})` })),
+    ...(user.team_id && !hasTeam ? [{ value: "team", label: "Entire team" }] : []),
+  ] : [];
 
   return (
-    <div className="dialog-bg" role="dialog" aria-modal="true"><div className="dialog">
-      <h2>Share "{logbook.title}"</h2>
+    <Modal open title={`Share "${logbook.title}"`} onCancel={() => onClose(false)} width={600}
+      footer={<Space>
+        <Button onClick={() => onClose(false)}>Cancel</Button>
+        <Popconfirm title="Stop sharing with everyone?" disabled={!shares?.length} onConfirm={() => save([])}><Button danger disabled={!shares?.length}>Stop sharing</Button></Popconfirm>
+        <Button type="primary" disabled={!shares} onClick={() => save(shares)}>Save sharing</Button>
+      </Space>}>
       <p>This logbook is private until you add people. Only you can change sharing.</p>
-      {!shares ? <p>Loading…</p> : (
-        <>
+      {!shares ? <Skeleton active /> : (
+        <Space direction="vertical" className="w-full">
           {shares.map((s, i) => (
-            <div className="row" key={i}>
-              <strong className="grow">{s.team ? "Entire team" : name(s.user_id)}</strong>
-              <select value={s.permission} onChange={(e) => update(i, { permission: e.target.value })}>{PERMS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-              <button className="danger small" onClick={() => setShares(shares.filter((_, j) => j !== i))}>Remove</button>
+            <div className="flex gap-2 items-center" key={i}>
+              <strong className="flex-1">{s.team ? "Entire team" : name(s.user_id)}</strong>
+              <Select value={s.permission} options={PERMS} onChange={(v) => update(i, { permission: v })} className="w-56" />
+              <Button danger size="small" onClick={() => setShares(shares.filter((_, j) => j !== i))}>Remove</Button>
             </div>
           ))}
-          <div className="row">
-            <select className="grow" value={pick} onChange={(e) => setPick(e.target.value)}>
-              <option value="">Add a person…</option>
-              {people.filter((p) => !shares.some((s) => s.user_id === p.id)).map((p) => <option key={p.id} value={p.id}>{p.full_name} ({p.role.replace("_", " ")})</option>)}
-              {user.team_id && !hasTeam && <option value="team">Entire team</option>}
-            </select>
-            <select value={perm} onChange={(e) => setPerm(e.target.value)}>{PERMS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-            <button disabled={!pick} onClick={() => { setShares([...shares, pick === "team" ? { team: true, permission: perm } : { user_id: Number(pick), permission: perm }]); setPick(""); }}>Add</button>
+          <div className="flex gap-2">
+            <Select className="flex-1" showSearch optionFilterProp="label" placeholder="Add a person…" value={pick} onChange={setPick} options={options} />
+            <Select value={perm} options={PERMS} onChange={setPerm} className="w-56" />
+            <Button disabled={pick == null} onClick={() => { setShares([...shares, pick === "team" ? { team: true, permission: perm } : { user_id: Number(pick), permission: perm }]); setPick(null); }}>Add</Button>
           </div>
-        </>
+        </Space>
       )}
-      {err && <p className="error">{err}</p>}
-      <div className="row">
-        <button className="primary" disabled={!shares} onClick={() => save(shares)}>Save sharing</button>
-        <button className="danger" disabled={!shares?.length} onClick={() => confirm("Stop sharing with everyone?") && save([])}>Stop sharing</button>
-        <button onClick={() => onClose(false)}>Cancel</button>
-      </div>
-    </div></div>
+      {err && <Alert type="error" showIcon message={err} className="mt-3" />}
+    </Modal>
   );
 }

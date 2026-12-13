@@ -143,7 +143,17 @@ def save_rows(lid: int, tid: int, body: RowsIn, user: User = Depends(current_use
     keys = {c["key"] for c in t.config["columns"]}
     gk = t.config["group_key"]
     existing = {r.id: r for r in t.rows}
+    kinds = {c["key"]: c for c in t.config["columns"]}
+
+    def valid(k, v):  # dropdown cells only accept their listed options; checkboxes only "true"
+        c = kinds[k]
+        return v in c.get("options", []) if c.get("type") == "dropdown" else v == "true" if c.get("type") == "checkbox" else True
+
     clean = lambda d: {k: str(v) for k, v in (d or {}).items() if k in keys and k != gk and str(v) != ""}  # noqa: E731
+    for r in body.rows:
+        bad = next((k for k, v in clean(r.data).items() if not valid(k, v)), None)
+        if bad:
+            raise HTTPException(400, f'Invalid value for column "{kinds[bad]["name"]}"')
     incoming = {r.id for r in body.rows if r.id}
     if not incoming <= set(existing):
         raise HTTPException(400, "Unknown row")
@@ -162,6 +172,37 @@ def save_rows(lid: int, tid: int, body: RowsIn, user: User = Depends(current_use
     lb.updated_at = datetime.utcnow()
     db.commit()
     return [row_out(r) for r in t.rows]
+
+
+ALIGNS = {"left", "center", "right", "full"}
+
+
+class TableLayout(BaseModel):
+    id: int
+    align: str = "full"
+    width: int | None = Field(None, ge=280, le=4000)   # pixels; ignored for "full"
+
+
+class LayoutIn(BaseModel):
+    tables: list[TableLayout]   # in the order the tables should appear
+
+
+@router.put("/logbooks/{lid}/layout")  # how the tables are arranged on the page: order, alignment, width. Row data is never touched.
+def save_layout(lid: int, body: LayoutIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 3)
+    by_id = {t.id: t for t in lb.tables}
+    ids = [x.id for x in body.tables]
+    if len(ids) != len(set(ids)) or set(ids) != set(by_id):
+        raise HTTPException(400, "The layout must list every table of this logbook exactly once")
+    if any(x.align not in ALIGNS for x in body.tables):
+        raise HTTPException(400, "Alignment must be left, center, right or full")
+    for i, x in enumerate(body.tables):
+        t = by_id[x.id]
+        t.position = i
+        t.config = {**t.config, "layout": {"align": x.align, "width": None if x.align == "full" else x.width}}  # reassign so the JSON change is saved
+    db.commit()
+    db.refresh(lb)
+    return [{"id": t.id, "position": t.position, "layout": t.config.get("layout")} for t in lb.tables]
 
 
 @router.post("/logbooks/{lid}/export")  # builds Excel + PDF and keeps them under My Documents

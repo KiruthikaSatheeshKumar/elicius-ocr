@@ -4,19 +4,16 @@ Everything reads from the read-only view `logbook_cells`: one line per (row, col
 name (looked up from each logbook table's config), so manual and scanned logbooks can be queried together.
 No existing table or row is changed.
 """
-import io
 import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
-from openpyxl import Workbook
-from openpyxl.styles import Font
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from ..core import current_user, engine, get_db
 from ..models import User
+from ..nlq import MAX_VALUES, interpret
 
 router = APIRouter(prefix="/insights", tags=["insights"])
 
@@ -80,7 +77,7 @@ def need_pg():
 
 # ---------------------------------------------------------------- request models
 OPS = {"eq", "ne", "gt", "gte", "lt", "lte", "contains", "missing", "present", "on_or_after", "on_or_before"}
-GROUPS = {"none", "logbook", "table", "template", "team", "day", "month", "date_column"}
+GROUPS = {"none", "logbook", "table", "template", "team", "day", "month", "date_column", "date_month", "column"}
 norm = lambda s: re.sub(r"\s+", " ", (s or "").strip()).lower()  # noqa: E731
 
 
@@ -106,12 +103,15 @@ class Filters(BaseModel):
 class SearchIn(Filters):
     show_columns: list[str] = []
     limit: int = Field(200, ge=1, le=1000)
+    sort_column: str | None = None            # order rows by this column's value (numbers numerically)
+    sort_desc: bool = False
 
 
 class AnalyzeIn(Filters):
     columns: list[str] = []                   # empty = just count matching rows
     group_by: str = "none"
     date_column: str | None = None
+    group_column: str | None = None           # group_by "column": one group per distinct value of this column
 
 
 # ---------------------------------------------------------------- safe SQL builders (values always bound)
@@ -217,26 +217,6 @@ def filter_options(user: User = Depends(current_user), db: Session = Depends(get
             "teams": [dict(r) for r in teams], "tables": [r["name"] for r in tables]}
 
 
-@router.get("/columns")  # the real column names found across your logbooks, with a guessed data type
-def columns(template_id: int | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    need_pg(); p: dict = {}
-    w = [access_sql(user, p), "v.row_has_data"]
-    if template_id:
-        w.append("v.template_id = :tpl"); p["tpl"] = template_id
-    rows = run(db, f"""SELECT v.column_name_norm AS key, MIN(v.column_name) AS name,
-        COUNT(DISTINCT v.logbook_id) AS logbooks, COUNT(DISTINCT v.table_id) AS tables,
-        COUNT(*) FILTER (WHERE btrim(coalesce(v.value, '')) <> '') AS filled,
-        COUNT(*) FILTER (WHERE lb_num(v.value) IS NOT NULL) AS numbers,
-        COUNT(*) FILTER (WHERE lb_date(v.value) IS NOT NULL) AS dates
-        FROM logbook_cells v WHERE {' AND '.join(w)} GROUP BY 1 ORDER BY 2""", p)
-    out = []
-    for r in rows:
-        f = r["filled"]
-        kind = "number" if f and r["numbers"] / f >= .8 else "date" if f and r["dates"] / f >= .8 else "text"
-        out.append({"key": r["key"], "name": r["name"].strip(), "type": kind, "logbooks": r["logbooks"], "tables": r["tables"], "filled": f})
-    return out
-
-
 def search_data(db, user, b: SearchIn):
     p: dict = {}
     w = where_sql(user, b, p)
@@ -248,20 +228,21 @@ def search_data(db, user, b: SearchIn):
     lbs = run(db, f"""SELECT v.logbook_id AS id, v.logbook_title AS title, COUNT(DISTINCT v.row_id) AS matches
         FROM logbook_cells v WHERE {cond} GROUP BY 1, 2 ORDER BY 3 DESC, 1""", p)
     p["lim"] = b.limit
+    join, group_extra, order = "", "", "v.logbook_date DESC, v.logbook_id, v.table_id, v.row_position"
+    if b.sort_column:
+        d = "DESC" if b.sort_desc else "ASC"
+        join = "LEFT JOIN LATERAL (SELECT d.value AS sv FROM logbook_cells d WHERE d.row_id = v.row_id AND d.column_name_norm = :scol LIMIT 1) sc ON TRUE"
+        p["scol"] = norm(b.sort_column)
+        group_extra = ", sc.sv"
+        order = f"lb_num(sc.sv) {d} NULLS LAST, lower(sc.sv) {d} NULLS LAST, " + order
     rows = run(db, f"""SELECT v.logbook_id, v.logbook_title, v.logbook_date, v.table_name, v.row_position, v.group_label,
         jsonb_agg(jsonb_build_array(v.column_name, v.value) ORDER BY v.column_position) AS cells
-        FROM logbook_cells v WHERE {cond}{show}
-        GROUP BY v.logbook_id, v.logbook_title, v.logbook_date, v.table_id, v.table_name, v.row_id, v.row_position, v.group_label
-        ORDER BY v.logbook_date DESC, v.logbook_id, v.table_id, v.row_position LIMIT :lim""", p)
+        FROM logbook_cells v {join} WHERE {cond}{show}
+        GROUP BY v.logbook_id, v.logbook_title, v.logbook_date, v.table_id, v.table_name, v.row_id, v.row_position, v.group_label{group_extra}
+        ORDER BY {order} LIMIT :lim""", p)
     return {"total": total, "shown": len(rows), "logbooks": [dict(r) for r in lbs],
             "rows": [{"logbook_id": r["logbook_id"], "logbook": r["logbook_title"], "date": str(r["logbook_date"]),
                       "table": r["table_name"], "row": r["row_position"] + 1, "cells": r["cells"]} for r in rows]}
-
-
-@router.post("/search")
-def search(body: SearchIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    need_pg()
-    return search_data(db, user, body)
 
 
 GROUP_SQL = {  # key expression, label expression
@@ -273,6 +254,8 @@ GROUP_SQL = {  # key expression, label expression
     "day": ("v.logbook_date::text", "MIN(v.logbook_date::text)"),
     "month": ("to_char(v.logbook_date, 'YYYY-MM')", "MIN(to_char(v.logbook_date, 'YYYY-MM'))"),
     "date_column": ("coalesce(dd.dv::text, 'no date')", "coalesce(MIN(dd.dv::text), 'No date in row')"),
+    "date_month": ("coalesce(to_char(dd.dv, 'YYYY-MM'), 'no date')", "coalesce(MIN(to_char(dd.dv, 'YYYY-MM')), 'No date in row')"),
+    "column": ("lower(coalesce(nullif(btrim(gc.gv), ''), '(blank)'))", "coalesce(nullif(MIN(btrim(gc.gv)), ''), '(blank)')"),
 }
 
 
@@ -292,16 +275,21 @@ def trend(points: list[float]):
 def analyze_data(db, user, b: AnalyzeIn):
     if b.group_by not in GROUPS:
         raise HTTPException(400, "Unknown group_by")
-    if b.group_by == "date_column" and not b.date_column:
+    if b.group_by in ("date_column", "date_month") and not b.date_column:
         raise HTTPException(400, "Choose the date column to group by")
+    if b.group_by == "column" and not b.group_column:
+        raise HTTPException(400, "Choose the column to group by")
     p: dict = {}
     w = where_sql(user, b, p)
     join = ""
-    if b.group_by == "date_column":
+    if b.group_by in ("date_column", "date_month"):
         join = "LEFT JOIN LATERAL (SELECT lb_date(d.value) AS dv FROM logbook_cells d WHERE d.row_id = v.row_id AND d.column_name_norm = :dcol LIMIT 1) dd ON TRUE"
         p["dcol"] = norm(b.date_column)
+    elif b.group_by == "column":
+        join = "LEFT JOIN LATERAL (SELECT d.value AS gv FROM logbook_cells d WHERE d.row_id = v.row_id AND d.column_name_norm = :gcol LIMIT 1) gc ON TRUE"
+        p["gcol"] = norm(b.group_column)
     gk, gl = GROUP_SQL[b.group_by]
-    order = "MIN(v.logbook_date), k" if b.group_by in ("logbook", "day", "month") else "k" if b.group_by == "date_column" else "label"
+    order = "MIN(v.logbook_date), k" if b.group_by in ("logbook", "day", "month") else "k" if b.group_by in ("date_column", "date_month") else "label"
     if not b.columns:   # "how many entries": count rows
         rows = run(db, f"""SELECT {gk} AS k, {gl} AS label, COUNT(DISTINCT v.row_id) AS n
             FROM logbook_cells v {join} WHERE {' AND '.join(w)} GROUP BY 1 ORDER BY {order}""", p)
@@ -335,49 +323,266 @@ def analyze_data(db, user, b: AnalyzeIn):
                         "max": max((x["max"] for x in g if x["max"] is not None), default=None)}
         if b.group_by != "none" and len(vals) > 1:
             s["highest"] = max(vals, key=lambda x: x["avg"])["label"]; s["lowest"] = min(vals, key=lambda x: x["avg"])["label"]
-            if b.group_by in ("logbook", "day", "month", "date_column"):
+            if b.group_by in ("logbook", "day", "month", "date_column", "date_month"):
                 s["trend"] = trend([x["avg"] for x in g])
         out.append(s)
     return {"series": out, "group_by": b.group_by}
 
 
-@router.post("/analyze")
-def analyze(body: AnalyzeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+# ---------------------------------------------------------------- ask a question in plain language
+class AskIn(BaseModel):
+    question: str
+    logbook_ids: list[int]
+    template_id: int | None = None
+
+
+def fmt(v):
+    if v is None:
+        return None
+    return int(v) if float(v).is_integer() else round(float(v), 2)
+
+
+def column_meta(db, user, ids: list[int]):
+    """Columns (with type and category values) found in the selected logbooks, read under the user's own access."""
+    f = Filters(logbook_ids=ids); p: dict = {}
+    w = " AND ".join(where_sql(user, f, p))
+    rows = run(db, f"""SELECT v.column_name_norm AS norm, MIN(v.column_name) AS name, MIN(v.column_position) AS pos,
+        COUNT(*) FILTER (WHERE btrim(coalesce(v.value, '')) <> '') AS filled,
+        COUNT(*) FILTER (WHERE lb_num(v.value) IS NOT NULL) AS numbers,
+        COUNT(*) FILTER (WHERE lb_date(v.value) IS NOT NULL) AS dates
+        FROM logbook_cells v WHERE {w} GROUP BY 1 ORDER BY 3, 2""", p)
+    cols = []
+    for r in rows:
+        n = r["filled"]
+        kind = "number" if n and r["numbers"] / n >= .8 else "date" if n and r["dates"] / n >= .8 else "text"
+        cols.append({"name": r["name"].strip(), "norm": r["norm"], "type": kind, "filled": n, "values": None})
+    text_cols = [c["norm"] for c in cols if c["type"] == "text"]
+    if text_cols:
+        p["tcols"] = text_cols
+        vals = run(db, f"""SELECT v.column_name_norm AS norm, MIN(btrim(v.value)) AS raw, COUNT(DISTINCT v.row_id) AS n
+            FROM logbook_cells v WHERE {w} AND v.column_name_norm = ANY(:tcols) AND btrim(coalesce(v.value, '')) <> ''
+            GROUP BY v.column_name_norm, lower(btrim(v.value)) LIMIT 30000""", p)
+        by: dict = {}
+        for r in vals:
+            by.setdefault(r["norm"], {})[r["raw"]] = r["n"]
+        for c in cols:
+            v = by.get(c["norm"])
+            c["values"] = v if v and len(v) <= MAX_VALUES else None
+    tables = [r["name"] for r in run(db, f"SELECT DISTINCT v.table_name AS name FROM logbook_cells v WHERE {w}", p)]
+    return cols, tables
+
+
+def value_counts(db, user, f: Filters, column: str, limit: int):
+    p: dict = {}
+    w = " AND ".join(where_sql(user, f, p)); p["fc"], p["lim"] = norm(column), limit
+    rows = run(db, f"""SELECT lower(btrim(v.value)) AS k, MIN(btrim(v.value)) AS label, COUNT(DISTINCT v.row_id) AS n
+        FROM logbook_cells v WHERE {w} AND v.column_name_norm = :fc AND btrim(coalesce(v.value, '')) <> ''
+        GROUP BY 1 ORDER BY 3 DESC, 2 LIMIT :lim""", p)
+    total = run(db, f"""SELECT COUNT(DISTINCT lower(btrim(v.value))) AS d, COUNT(DISTINCT v.row_id) AS n FROM logbook_cells v
+        WHERE {w} AND v.column_name_norm = :fc AND btrim(coalesce(v.value, '')) <> ''""", p)[0]
+    return [(r["label"], r["n"]) for r in rows], total["d"], total["n"]
+
+
+def sources_of(db, user, f: Filters):
+    p: dict = {}
+    w = " AND ".join(where_sql(user, f, p))
+    return [{"id": r["id"], "title": r["title"], "matches": r["n"]} for r in run(db, f"""SELECT v.logbook_id AS id, MIN(v.logbook_title) AS title,
+        COUNT(DISTINCT v.row_id) AS n FROM logbook_cells v WHERE {w} GROUP BY 1 ORDER BY 3 DESC, 1""", p)]
+
+
+METRIC = {"sum": ("sum", "Total"), "avg": ("avg", "Average"), "max": ("max", "Highest"), "min": ("min", "Lowest")}
+
+
+def stats_table(series):
+    return {"title": "Summary of numbers", "columns": ["Column", "Entries", "Missing", "Total", "Average", "Lowest", "Highest"],
+            "rows": [[s["column"], s["overall"]["count"], s["overall"]["missing"], fmt(s["overall"]["sum"]), fmt(s["overall"]["avg"]),
+                      fmt(s["overall"]["min"]), fmt(s["overall"]["max"])] for s in series]}
+
+
+@router.post("/ask")
+def ask(body: AskIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     need_pg()
-    return analyze_data(db, user, body)
+    question = " ".join(body.question.split())
+    if len(question) < 3:
+        raise HTTPException(400, "Type a question first")
+    if len(question) > 500:
+        raise HTTPException(400, "Keep the question under 500 characters")
+    ids = list(dict.fromkeys(body.logbook_ids))
+    if not ids:
+        raise HTTPException(400, "Select at least one logbook")
+    if len(ids) > 200:
+        raise HTTPException(400, "Select at most 200 logbooks")
+    # authorisation: every selected logbook must be readable by this user (same rule as everywhere else)
+    p: dict = {"ids": ids}
+    ok = {r["id"]: r["template_id"] for r in run(db, f"SELECT DISTINCT v.logbook_id AS id, v.template_id FROM logbook_cells v WHERE {access_sql(user, p)} AND v.logbook_id = ANY(:ids)", p)}
+    if set(ids) - set(ok):
+        raise HTTPException(403, "You do not have permission to analyse one or more of the selected logbooks")
+    if body.template_id and any(t != body.template_id for t in ok.values()):
+        raise HTTPException(400, "The selected logbooks do not all use the chosen template")
 
+    cols, tables = column_meta(db, user, ids)
+    if not cols:
+        return {"question": question, "found": False, "chips": [], "kpis": [], "tables": [], "chart": None, "records": None, "sources": [],
+                "answer": None, "message": "The selected logbooks have no data entered yet."}
+    plan = interpret(question, cols, tables)
+    out = {"question": question, "intent": plan["intent"], "found": True, "answer": None, "message": None,
+           "chips": [], "kpis": [], "tables": [], "chart": None, "records": None, "sources": []}
+    names = ", ".join(c["name"] for c in cols[:12])
+    if plan["problem"]:
+        out.update(found=False, message=f'{plan["problem"]} Columns in the selected logbooks: {names}.')
+        return out
 
-class ExportIn(BaseModel):
-    mode: str = "records"          # records | analysis
-    search: SearchIn = SearchIn()
-    analyze: AnalyzeIn = AnalyzeIn()
+    conds = [Cond(**c) for c in plan["conditions"]]
+    f = Filters(logbook_ids=ids, conditions=conds, table_name=plan["table"], q=plan["text"])
+    out["chips"] = [{"label": "Logbooks", "value": str(len(ids))}]
+    out["chips"] += [{"label": "Filter", "value": f'{c["column"]} {dict(eq="=", ne="is not", gt=">", gte=">=", lt="<", lte="<=").get(c["op"], c["op"])} {c["value"]}'} for c in plan["conditions"]]
+    if plan["table"]:
+        out["chips"].append({"label": "Table", "value": plan["table"]})
+    if plan["text"]:
+        out["chips"].append({"label": "Contains", "value": plan["text"]})
+    srt = plan["sort"] if plan["intent"] == "records" else None
+    if srt:
+        out["chips"].append({"label": "Sorted by", "value": f'{srt["column"]} {"descending" if srt["desc"] else "ascending"}'})
+    if plan["num_cols"] and plan["intent"] in ("aggregate", "group"):
+        out["chips"].append({"label": "Measure", "value": ", ".join(plan["num_cols"])})
+    out["sources"] = sources_of(db, user, f)
+    nothing = lambda: out.update(found=False, message="No matching data was found in the selected logbooks. Try removing a filter or selecting more logbooks.")  # noqa: E731
+    intent, grp = plan["intent"], plan["group"]
 
+    if intent == "summary":
+        sf = Filters(logbook_ids=ids, include_empty_rows=True); p = {}
+        w = " AND ".join(where_sql(user, sf, p))
+        per = run(db, f"""SELECT v.logbook_id AS id, MIN(v.logbook_title) AS title, MIN(v.logbook_date) AS d, COUNT(DISTINCT v.table_id) AS t,
+            COUNT(DISTINCT v.row_id) FILTER (WHERE v.row_has_data) AS r, COUNT(*) FILTER (WHERE btrim(coalesce(v.value, '')) <> '') AS filled, COUNT(*) AS cells
+            FROM logbook_cells v WHERE {w} GROUP BY 1 ORDER BY 3, 1""", p)
+        rows_total = sum(r["r"] for r in per)
+        if not rows_total:
+            nothing(); return out
+        out["sources"] = [{"id": r["id"], "title": r["title"], "matches": r["r"]} for r in per]
+        out["answer"] = f"{len(per)} logbook{'s' if len(per) != 1 else ''} with {rows_total} filled row{'s' if rows_total != 1 else ''} across {len(cols)} column{'s' if len(cols) != 1 else ''}."
+        filled, cells = sum(r["filled"] for r in per), sum(r["cells"] for r in per)
+        out["kpis"] = [{"label": "Logbooks", "value": len(per)}, {"label": "Filled rows", "value": rows_total}, {"label": "Columns", "value": len(cols)},
+                       {"label": "Cells filled", "value": f"{round(filled / cells * 100)}%" if cells else "0%"}]
+        out["tables"].append({"title": "Logbooks", "columns": ["Logbook", "Created", "Tables", "Filled rows", "Cells filled"],
+                              "rows": [[r["title"], str(r["d"]), r["t"], r["r"], f'{round(r["filled"] / r["cells"] * 100) if r["cells"] else 0}%'] for r in per]})
+        numeric = [c["name"] for c in cols if c["type"] == "number"][:8]
+        if numeric:
+            series = analyze_data(db, user, AnalyzeIn(logbook_ids=ids, columns=numeric))["series"]
+            out["tables"].append(stats_table(series))
+        for c in [c for c in cols if c["type"] == "text" and c["values"] and 2 <= len(c["values"]) <= 15][:3]:
+            top = sorted(c["values"].items(), key=lambda kv: -kv[1])
+            out["tables"].append({"title": f'{c["name"]} breakdown', "columns": [c["name"], "Rows"], "rows": [[k, n] for k, n in top]})
+        if len(per) > 1:
+            out["chart"] = {"title": "Filled rows per logbook", "kind": "bar", "labels": [r["title"] for r in per], "series": [{"name": "Rows", "values": [r["r"] for r in per]}]}
+        return out
 
-@router.post("/export")
-def export(body: ExportIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    need_pg()
-    wb = Workbook(); ws = wb.active
-    bold = Font(bold=True)
-    if body.mode == "analysis":
-        ws.title = "Analysis"
-        ws.append(["Column", "Group", "Entries", "Missing", "Numeric values", "Sum", "Average", "Min", "Max"])
-        for s in analyze_data(db, user, body.analyze)["series"]:
-            for g in s["groups"]:
-                ws.append([s["column"], g["label"], g["count"], g.get("missing"), g.get("numeric_count"), g.get("sum"), g.get("avg"), g.get("min"), g.get("max")])
-    else:
-        ws.title = "Records"
-        body.search.limit = 1000
-        data = search_data(db, user, body.search); names: list[str] = []
-        for r in data["rows"]:
-            for n, _ in r["cells"]:
-                if n not in names:
-                    names.append(n)
-        ws.append(["Logbook", "Logbook date", "Table", "Row"] + names)
-        for r in data["rows"]:
-            vals = {n: v for n, v in r["cells"]}
-            ws.append([r["logbook"], r["date"], r["table"], r["row"]] + [vals.get(n) for n in names])
-    for c in ws[1]:
-        c.font = bold
-    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
-    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                             headers={"Content-Disposition": 'attachment; filename="insights.xlsx"'})
+    if not out["sources"]:
+        nothing(); return out
+    matched = sum(x["matches"] for x in out["sources"])
+
+    if intent == "frequency":
+        col = plan["subject"]
+        top, distinct, rows_n = value_counts(db, user, f, col, plan["topn"])
+        if not top:
+            nothing(); return out
+        out["answer"] = f'Most frequent {col}: {top[0][0]} ({top[0][1]} entr{"y" if top[0][1] == 1 else "ies"}). {distinct} different value{"s" if distinct != 1 else ""} across {rows_n} rows.'
+        out["kpis"] = [{"label": "Most frequent", "value": top[0][0]}, {"label": "Entries", "value": top[0][1]}, {"label": "Different values", "value": distinct}]
+        out["tables"].append({"title": f"{col} by frequency", "columns": [col, "Entries", "Share"], "rows": [[k, n, f"{round(n / rows_n * 100)}%"] for k, n in top]})
+        out["chart"] = {"title": f"{col} by frequency", "kind": "bar", "labels": [k for k, _ in top], "series": [{"name": "Entries", "values": [n for _, n in top]}]}
+        return out
+
+    if intent == "count":
+        out["answer"] = f"{matched} matching row{'s' if matched != 1 else ''} in {len(out['sources'])} logbook{'s' if len(out['sources']) != 1 else ''}."
+        out["kpis"] = [{"label": "Matching rows", "value": matched}, {"label": "Logbooks", "value": len(out["sources"])}]
+        if plan["subject"]:
+            _, distinct, _ = value_counts(db, user, f, plan["subject"], 1)
+            out["answer"] += f" That covers {distinct} different {plan['subject']} value{'s' if distinct != 1 else ''}."
+            out["kpis"].append({"label": f"Different {plan['subject']}", "value": distinct})
+        if len(out["sources"]) > 1:
+            out["tables"].append({"title": "Matches per logbook", "columns": ["Logbook", "Rows"], "rows": [[x["title"], x["matches"]] for x in out["sources"]]})
+            out["chart"] = {"title": "Matching rows per logbook", "kind": "bar", "labels": [x["title"] for x in out["sources"]], "series": [{"name": "Rows", "values": [x["matches"] for x in out["sources"]]}]}
+        return out
+
+    if intent in ("aggregate", "group"):
+        agg = plan["agg"] or "sum"
+        measure = plan["num_cols"] if agg != "count" else []
+        by, label = grp["by"], None
+        a = AnalyzeIn(**f.model_dump(), columns=measure)
+        if by in ("month", "day"):
+            dcol = next((c["name"] for c in cols if c["type"] == "date"), None)
+            if dcol:
+                a.group_by, a.date_column = ("date_month" if by == "month" else "date_column"), dcol
+                label = f'{by} (from column "{dcol}")'
+            else:
+                a.group_by, label = by, f"{by} (logbook creation date)"
+        elif by == "column":
+            a.group_by, a.group_column, label = "column", grp["column"], grp["column"]
+        elif by == "logbook":
+            a.group_by, label = "logbook", "logbook"
+        out["chips"].append({"label": "Grouped by", "value": label}) if label else None
+        res = analyze_data(db, user, a)
+        series = res["series"]
+        if intent == "aggregate" or by == "none":
+            for s in series:
+                o = s["overall"]
+                if not o["numeric_count"]:
+                    out["found"], out["message"] = False, f'"{s["column"]}" has no numeric values in the matching rows.'; return out
+            parts = []
+            for s in series:
+                o = s["overall"]; key, word = METRIC[agg]
+                v = fmt({"sum": o["sum"], "avg": o["avg"], "max": o["max"], "min": o["min"]}[agg])
+                parts.append(f'{word.lower()} {s["column"]}: {v} ({o["numeric_count"]} values)')
+                out["kpis"].append({"label": f'{word} {s["column"]}', "value": v})
+            out["answer"] = "; ".join(parts).capitalize() + f" across {len(out['sources'])} logbook{'s' if len(out['sources']) != 1 else ''}."
+            out["tables"].append(stats_table(series))
+            if len(ids) > 1 and len(out["sources"]) > 1:  # break the answer down by logbook so it can be checked
+                by_lb = analyze_data(db, user, AnalyzeIn(**f.model_dump(), columns=measure, group_by="logbook"))["series"]
+                out["tables"].append({"title": "By logbook", "columns": ["Logbook"] + [f'{s["column"]} ({METRIC[agg][1].lower()})' for s in by_lb],
+                                      "rows": [[g["label"]] + [fmt(next((x[METRIC[agg][0]] for x in s["groups"] if x["key"] == g["key"]), None)) for s in by_lb] for g in by_lb[0]["groups"]]})
+                out["chart"] = {"title": f'{METRIC[agg][1]} by logbook', "kind": "bar", "labels": [g["label"] for g in by_lb[0]["groups"]],
+                                "series": [{"name": s["column"], "values": [x[METRIC[agg][0]] for x in s["groups"]] } for s in by_lb]}
+            return out
+        # grouped
+        if agg == "count":
+            s = series[0]
+            groups = s["groups"]
+            out["answer"] = f"{s['overall']['count']} matching rows, split by {label}."
+            out["tables"].append({"title": f"Rows by {label}", "columns": [label.split(" (")[0].capitalize(), "Rows"], "rows": [[g["label"], g["count"]] for g in groups]})
+            out["chart"] = {"title": f"Rows by {label}", "kind": "line" if by in ("month", "day") else "bar", "labels": [g["label"] for g in groups], "series": [{"name": "Rows", "values": [g["count"] for g in groups]}]}
+            return out
+        key, word = METRIC[agg]
+        series = [s for s in series if s["overall"]["numeric_count"]]
+        if not series:
+            out["found"], out["message"] = False, "There are no numeric values to compare in the matching rows."; return out
+        head = label.split(" (")[0].capitalize()
+        labels = list(dict.fromkeys(g["label"] for s in series for g in s["groups"]))
+        if by == "column":  # largest first reads better for categories
+            first = series[0]["groups"]
+            labels = [g["label"] for g in sorted(first, key=lambda g: -(g[key] if g[key] is not None else float("-inf")))]
+        val = lambda s, lab: next((g[key] for g in s["groups"] if g["label"] == lab), None)  # noqa: E731
+        out["tables"].append({"title": f'{word} by {label}', "columns": [head] + [f'{s["column"]} ({word.lower()})' for s in series] + ["Entries"],
+                              "rows": [[lab] + [fmt(val(s, lab)) for s in series] + [next((g["count"] for g in series[0]["groups"] if g["label"] == lab), 0)] for lab in labels]})
+        out["chart"] = {"title": f'{word} {series[0]["column"]} by {label}', "kind": "line" if by in ("month", "day") else "bar", "labels": labels,
+                        "series": [{"name": s["column"], "values": [val(s, lab) for lab in labels] } for s in series]}
+        s0 = series[0]; ranked = [g for g in s0["groups"] if g[key] is not None]
+        if ranked:
+            hi, lo = max(ranked, key=lambda g: g[key]), min(ranked, key=lambda g: g[key])
+            out["answer"] = f'{word} {s0["column"]} by {label}: highest in {hi["label"]} ({fmt(hi[key])})' + (f', lowest in {lo["label"]} ({fmt(lo[key])})' if lo is not hi else "") + "."
+            out["kpis"] = [{"label": "Highest", "value": f'{hi["label"]}: {fmt(hi[key])}'}, {"label": "Lowest", "value": f'{lo["label"]}: {fmt(lo[key])}'}, {"label": "Groups", "value": len(ranked)}]
+            if s0.get("trend"):
+                t = s0["trend"]; out["answer"] += f' Trend: {"about flat" if t["direction"] == "flat" else "going " + t["direction"]}' + (f' ({t["change_pct"]}%)' if t["change_pct"] is not None else "") + "."
+        return out
+
+    # records: list the matching rows, and the distinct values of the column asked about
+    d = search_data(db, user, SearchIn(**f.model_dump(), limit=plan["limit"] or 200, sort_column=srt and srt["column"], sort_desc=bool(srt and srt["desc"])))
+    out["records"] = d
+    out["answer"] = f'Found {d["total"]} matching row{"s" if d["total"] != 1 else ""} in {len(d["logbooks"])} logbook{"s" if len(d["logbooks"]) != 1 else ""}.'
+    out["kpis"] = [{"label": "Matching rows", "value": d["total"]}, {"label": "Logbooks", "value": len(d["logbooks"])}]
+    if plan["subject"]:
+        top, distinct, _ = value_counts(db, user, f, plan["subject"], 30)
+        if top:
+            shown = ", ".join(f"{k} ({n})" if n > 1 else k for k, n in top[:12])
+            out["answer"] += f' {plan["subject"]}: {shown}{" and more" if distinct > 12 else ""}.'
+            out["kpis"].append({"label": f"Different {plan['subject']}", "value": distinct})
+            out["tables"].append({"title": f"{plan['subject']} in matching rows", "columns": [plan["subject"], "Rows"], "rows": [[k, n] for k, n in top]})
+    return out

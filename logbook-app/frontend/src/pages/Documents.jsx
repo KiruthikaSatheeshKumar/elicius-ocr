@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { Alert, Button, Input, Space, Table } from "antd";
 import { api, download } from "../api";
 import ShareDialog from "../components/ShareDialog.jsx";
+import { ConfirmButton, StatusTag } from "../ui";
 
 const TITLES = { mine: "My Documents", shared: "Shared With Me", team: "All Team Documents", all: "All Documents" };
 
@@ -11,35 +13,28 @@ export default function Documents({ user }) {
   const load = useCallback(() => api(`/logbooks?scope=${scope}&q=${encodeURIComponent(q)}`).then(setItems).catch((e) => setErr(e.message)), [scope, q]);
   useEffect(() => { setErr(""); setItems(null); load(); }, [load]);
 
-  const remove = async (lb) => {
-    if (!confirm(`Delete "${lb.title}" and its files? This cannot be undone.`)) return;
-    try { await api(`/logbooks/${lb.id}`, { method: "DELETE" }); load(); } catch (x) { setErr(x.message); }
-  };
+  const remove = async (lb) => { try { await api(`/logbooks/${lb.id}`, { method: "DELETE" }); load(); } catch (x) { setErr(x.message); } };
+
+  const columns = [
+    { title: "Title", render: (_, lb) => <Space><Link to={`/entry/${lb.id}`}>{lb.title}</Link><StatusTag value={lb.source} /></Space> },
+    { title: "Owner", dataIndex: "owner" },
+    { title: "Updated", dataIndex: "updated_at", render: (d) => new Date(d + "Z").toLocaleDateString() },
+    { title: "Access", render: (_, lb) => <Space size={4}><StatusTag value={lb.permission} />{lb.shared && lb.owner_id === user.id && <StatusTag value="shared" />}</Space> },
+    { title: "Files", render: (_, lb) => lb.files.map((f) => <Button key={f.id} type="link" size="small" onClick={() => download(f).catch((e) => setErr(e.message))}>{f.kind === "original" ? "Original" : f.kind.toUpperCase()}</Button>) },
+    { title: "", render: (_, lb) => lb.owner_id === user.id && (
+      <Space>
+        <Button size="small" onClick={() => setSharing(lb)}>Share</Button>
+        <ConfirmButton size="small" danger title={`Delete "${lb.title}" and its files? This cannot be undone.`} onConfirm={() => remove(lb)}>Delete</ConfirmButton>
+      </Space>) },
+  ];
   return (
     <>
       <h1>{TITLES[scope] || "Documents"}</h1>
-      <div className="row"><input className="grow" placeholder="Search by title" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-      {err && <p className="error">{err}</p>}
-      {!items ? <p>Loading…</p> : items.length === 0 ? <p>Nothing here yet.</p> : (
-        <div className="panel" style={{ overflow: "auto" }}>
-          <table className="list">
-            <thead><tr><th>Title</th><th>Owner</th><th>Updated</th><th>Access</th><th>Files</th><th></th></tr></thead>
-            <tbody>
-              {items.map((lb) => (
-                <tr key={lb.id}>
-                  <td><Link to={`/entry/${lb.id}`}>{lb.title}</Link> <span className="tag">{lb.source.replace("_", " ")}</span></td>
-                  <td>{lb.owner}</td><td>{new Date(lb.updated_at + "Z").toLocaleDateString()}</td>
-                  <td><span className="tag">{lb.permission}</span>{lb.shared && lb.owner_id === user.id && <span className="tag">shared</span>}</td>
-                  <td>{lb.files.map((f) => <button key={f.id} className="link" onClick={() => download(f).catch((e) => setErr(e.message))}>{f.kind === "original" ? "Original" : f.kind.toUpperCase()}&nbsp;</button>)}</td>
-                  <td>{lb.owner_id === user.id && <div className="row">
-                    <button className="small" onClick={() => setSharing(lb)}>Share</button>
-                    <button className="small danger" onClick={() => remove(lb)}>Delete</button></div>}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <Input.Search allowClear size="large" placeholder="Search by title" onSearch={setQ} className="mb-4" />
+      {err && <Alert type="error" showIcon message={err} className="mb-4" />}
+      <div className="panel !p-0 overflow-hidden">
+        <Table rowKey="id" columns={columns} dataSource={items || []} loading={!items && !err} pagination={{ pageSize: 10, hideOnSinglePage: true }} scroll={{ x: true }} locale={{ emptyText: "Nothing here yet." }} />
+      </div>
       {sharing && <ShareDialog logbook={sharing} user={user} onClose={(changed) => { setSharing(null); changed && load(); }} />}
     </>
   );
