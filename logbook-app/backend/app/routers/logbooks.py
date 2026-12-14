@@ -179,8 +179,9 @@ ALIGNS = {"left", "center", "right", "full"}
 
 class TableLayout(BaseModel):
     id: int
-    align: str = "full"
-    width: int | None = Field(None, ge=280, le=4000)   # pixels; ignored for "full"
+    align: str = "left"   # left / center / right: where the table sits inside its row
+    width_pct: int = Field(100, ge=15, le=100)   # share of the page width; the row wraps when tables don't fit
+    new_row: bool = False   # force this table to start a new row (vertical stacking)
 
 
 class LayoutIn(BaseModel):
@@ -199,7 +200,7 @@ def save_layout(lid: int, body: LayoutIn, user: User = Depends(current_user), db
     for i, x in enumerate(body.tables):
         t = by_id[x.id]
         t.position = i
-        t.config = {**t.config, "layout": {"align": x.align, "width": None if x.align == "full" else x.width}}  # reassign so the JSON change is saved
+        t.config = {**t.config, "layout": {"align": x.align, "width_pct": x.width_pct, "new_row": x.new_row}}  # reassign so the JSON change is saved
     db.commit()
     db.refresh(lb)
     return [{"id": t.id, "position": t.position, "layout": t.config.get("layout")} for t in lb.tables]

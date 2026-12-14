@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Alert, Button, Space } from "antd";
 import { DownloadOutlined, EditOutlined, SaveOutlined } from "@ant-design/icons";
@@ -12,7 +12,8 @@ export default function ExcelEntry({ user }) {
   const { id } = useParams(); const nav = useNavigate(); const askText = useAskText();
   const [templates, setTemplates] = useState([]);
   const [lb, setLb] = useState(null); const [dirty, setDirty] = useState({});
-  const [dragId, setDragId] = useState(null); const [overId, setOverId] = useState(null); const [armed, setArmed] = useState(null);
+  const [dragId, setDragId] = useState(null); const [over, setOverState] = useState({ id: null, after: false }); const gridRef = useRef(null);
+  const setOver = (id, after = false) => setOverState((o) => (o.id === id && o.after === after ? o : { id, after }));
   const [layoutState, setLayoutState] = useState(""); const saveTimer = useRef(null); const latest = useRef(null);
   const [msg, setMsg] = useState(""); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
 
@@ -49,8 +50,15 @@ export default function ExcelEntry({ user }) {
   const setRows = (tid, rows) => { setLb({ ...lb, tables: lb.tables.map((x) => (x.id === tid ? { ...x, rows } : x)) }); setDirty({ ...dirty, [tid]: true }); setMsg(""); };
   const changeTables = (tables) => { setLb({ ...lb, tables }); persistLayout(tables); };
   const setLayout = (tid, patch) => changeTables(lb.tables.map((x) => (x.id === tid ? { ...x, config: { ...x.config, layout: { ...layoutOf(x), ...patch } } } : x)));
-  const moveTable = (from, to) => { if (from === to || to < 0 || to >= lb.tables.length) return; const a = [...lb.tables]; a.splice(to, 0, a.splice(from, 1)[0]); changeTables(a); };
-  const dropOn = (targetId) => { const from = lb.tables.findIndex((x) => x.id === dragId), to = lb.tables.findIndex((x) => x.id === targetId); setDragId(null); setOverId(null); setArmed(null); moveTable(from, to); };
+  // Drop before/after the target table; the flow layout then decides whether they sit side by side or wrap.
+  const dropOn = (targetId) => {
+    const after = over.after; setDragId(null); setOver(null);
+    if (dragId == null || dragId === targetId) return;
+    const moved = lb.tables.find((x) => x.id === dragId); const rest = lb.tables.filter((x) => x.id !== dragId);
+    rest.splice(rest.findIndex((x) => x.id === targetId) + (after ? 1 : 0), 0, moved);
+    changeTables(rest);
+  };
+  const dropAtEnd = () => { const d = dragId; setDragId(null); setOver(null); if (d == null) return; const moved = lb.tables.find((x) => x.id === d); changeTables([...lb.tables.filter((x) => x.id !== d), moved]); };
 
   const save = async () => {
     const saved = {};
@@ -78,15 +86,21 @@ export default function ExcelEntry({ user }) {
         {lb.files.filter((f) => f.kind !== "original").map((f) => <Button key={f.id} icon={<DownloadOutlined />} onClick={() => download(f)}>Download {f.kind.toUpperCase()}</Button>)}
       </Space>
       <ErrorAlert error={err} />{msg && <Alert type="success" showIcon message={msg} className="mb-4" />}
-      {canEdit && lb.tables.length > 1 && <p className="text-sm text-slate-500">Drag a table by its handle to rearrange, and choose how it is aligned. {layoutState === "saving" ? "Saving layout…" : layoutState === "saved" ? "Layout saved." : ""}</p>}
-      <div className="space-y-5">
-        {lb.tables.map((x, i) => (
-          <TableBlock key={x.id} title={x.name} dirty={dirty[x.id]} layout={layoutOf(x)} editable={canEdit} first={i === 0} last={i === lb.tables.length - 1}
-            dragState={{ id: x.id, dragId, overId, armed, setDragId, setOverId, setArmed }}
-            onMove={(d) => moveTable(i, i + d)} onDropOn={() => dropOn(x.id)} onLayout={(patch) => setLayout(x.id, patch)}>
-            <Sheet cfg={x.config} rows={x.rows} onChange={canAdd ? (rows) => setRows(x.id, rows) : null} canEditExisting={canEdit} canAdd={canAdd} canDelete={canEdit} />
-          </TableBlock>
-        ))}
+      {canEdit && lb.tables.length > 1 && <p className="text-sm text-slate-500">Drag a table by its handle onto the left or right side of another table to place it there, drag a table's right edge to resize it, and pick its width and position in its header. Tables wrap to the next row when they don't fit. {layoutState === "saving" ? "Saving layout…" : layoutState === "saved" ? "Layout saved." : ""}</p>}
+      <div ref={gridRef} className="flex flex-wrap items-start gap-4" onDragOver={(e) => { if (dragId != null && e.target === e.currentTarget) e.preventDefault(); }} onDrop={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); dropAtEnd(); } }}>
+        {lb.tables.map((x) => {
+          const layout = layoutOf(x);
+          return (
+            <Fragment key={x.id}>
+              {layout.new_row && <div className="basis-full h-0" aria-hidden />}
+              <TableBlock title={x.name} dirty={dirty[x.id]} layout={layout} editable={canEdit} containerRef={gridRef}
+                dragState={{ id: x.id, dragId, overId: over.id, overAfter: over.after, setDragId, setOver }}
+                onDropOn={() => dropOn(x.id)} onLayout={(patch) => setLayout(x.id, patch)}>
+                <Sheet cfg={x.config} rows={x.rows} onChange={canAdd ? (rows) => setRows(x.id, rows) : null} canEditExisting={canEdit} canAdd={canAdd} canDelete={canEdit} />
+              </TableBlock>
+            </Fragment>
+          );
+        })}
       </div>
       {p === "contributor" && <p>As a contributor you can add rows. Existing rows are locked.</p>}
     </>

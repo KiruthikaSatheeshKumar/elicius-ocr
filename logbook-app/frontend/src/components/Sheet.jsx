@@ -4,46 +4,82 @@ import { useAskText } from "../ui";
 
 // Spreadsheet-style table that mirrors the exported Excel/PDF layout (header colours, banding, merged group cells).
 export const DEFAULT_CONFIG = {
-  columns: [], group_key: null,
+  columns: [], group_key: null, group_keys: [],
   header: { bg: "#4472C4", color: "#FFFFFF", height: 54 },
   body: { height: 38, band: ["#FFFFFF", "#D9E1F2"] },
   groups: [{ label: "#DAE0F2", band: "#E8F0FA" }, { label: "#FFF2CC", band: "#FFF2CC" }],
   font: { name: "Calibri", size: 11 }, align: "center",
-  initial: { rows: 10, groups: [], rows_per_group: 4 },
+  initial: { rows: 10, groups: [], rows_per_group: 4, merge: {} },
 };
 
+/** Merged group columns with their starting labels and rows per group. Older configs only have group_key + initial.groups. */
+export function groupSpecs(cfg) {
+  const keys = cfg.group_keys ?? (cfg.group_key ? [cfg.group_key] : []);
+  const ini = cfg.initial || {};
+  return keys.map((key, i) => {
+    const m = ini.merge?.[key] ?? (i === 0 ? { groups: ini.groups, rows_per_group: ini.rows_per_group } : {});
+    return { key, groups: (m.groups || []).filter((g) => String(g).trim()), rows_per_group: Math.max(1, m.rows_per_group || 4) };
+  });
+}
+/** Config patch that sets the group columns (in column order) and keeps the older single-group fields in step. */
+export function withGroups(cfg, specs) {
+  const order = cfg.columns.map((c) => c.key);
+  const sorted = specs.filter((s) => order.includes(s.key)).sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
+  return { group_keys: sorted.map((s) => s.key), group_key: sorted[0]?.key ?? null,
+    initial: { ...cfg.initial, merge: Object.fromEntries(sorted.map((s) => [s.key, { groups: s.groups, rows_per_group: s.rows_per_group }])),
+      groups: sorted[0]?.groups ?? [], rows_per_group: sorted[0]?.rows_per_group ?? 4 } };
+}
+// The first group column is stored in row.group, the others in row.data[key].
+const getG = (r, key, first) => (first ? r.group : r.data[key]) || "";
+const putG = (r, key, first, v) => { if (first) r.group = v; else r.data[key] = v; };
+
 export function initialRows(cfg) {
-  const { initial: ini, group_key: gk } = cfg;
-  if (gk && ini.groups.length) return ini.groups.flatMap((g) => Array.from({ length: ini.rows_per_group }, () => ({ group: g, data: {} })));
-  return Array.from({ length: ini.rows }, () => ({ group: gk ? "" : null, data: {} }));
+  const specs = groupSpecs(cfg);
+  if (!specs.length) return Array.from({ length: cfg.initial.rows }, () => ({ group: null, data: {} }));
+  const n = Math.max(0, ...specs.map((s) => s.groups.length * s.rows_per_group)) || cfg.initial.rows;
+  return Array.from({ length: n }, (_, i) => {
+    const row = { group: "", data: {} };
+    specs.forEach((s, k) => putG(row, s.key, k === 0, s.groups[Math.floor(i / s.rows_per_group)] ?? ""));
+    return row;
+  });
 }
 
-function resolve(rows, cfg) {
-  const gk = cfg.group_key; let g = -1, within = 0, prev;
-  return rows.map((r, i) => {
-    if (!gk) return { fill: cfg.body.band[i % 2], first: false };
-    const first = i === 0 || r.group !== prev;
-    if (first) { g++; within = 0; prev = r.group; }
-    const pal = cfg.groups[g % cfg.groups.length];
-    const fill = within % 2 === 0 ? pal.band : "#FFFFFF"; within++;
-    return { fill, label: pal.label, first };
-  }).map((x, i, all) => {
-    if (x.first) { let n = 1; while (all[i + n] && !all[i + n].first) n++; x.span = n; }
-    return x;
+// Each group column merges independently: consecutive rows with the same label form one merged cell.
+function resolve(rows, cfg, specs) {
+  const runs = specs.map((s, k) => {
+    let idx = -1, prev; const res = rows.map((r, i) => { const v = getG(r, s.key, k === 0); const first = i === 0 || v !== prev; if (first) { idx++; prev = v; } return { idx, first, span: 0 }; });
+    res.forEach((x, i) => { if (x.first) { let n = 1; while (res[i + n] && !res[i + n].first) n++; x.span = n; } });
+    return res;
+  });
+  let within = 0;
+  return rows.map((_, i) => {
+    const first = specs.length > 0 && runs[0][i].first;
+    let fill = cfg.body.band[i % 2];
+    if (specs.length) { within = first ? 0 : within + 1; fill = within % 2 === 0 ? cfg.groups[runs[0][i].idx % cfg.groups.length].band : "#FFFFFF"; }
+    const cells = {};
+    specs.forEach((s, k) => { cells[s.key] = { ...runs[k][i], label: cfg.groups[runs[k][i].idx % cfg.groups.length].label }; });
+    return { fill, first, cells };
   });
 }
 
 export default function Sheet({ cfg, rows, onChange, canEditExisting = true, canAdd = true, canDelete = true }) {
   const askText = useAskText();
-  const gk = cfg.group_key, cols = cfg.columns, info = resolve(rows, cfg), readOnly = !onChange;
+  const specs = groupSpecs(cfg), cols = cfg.columns, info = resolve(rows, cfg, specs), readOnly = !onChange;
+  const gIndex = (key) => specs.findIndex((s) => s.key === key);
   const set = (fn) => onChange(fn(rows.map((r) => ({ ...r, data: { ...r.data } }))));
   const editable = (r) => !readOnly && (canEditExisting || !r.id);
   const setCell = (i, key, v) => set((rs) => { rs[i].data[key] = v; return rs; });
-  const setGroup = (i, n, v) => set((rs) => { for (let k = i; k < i + n; k++) rs[k].group = v; return rs; });
-  const addRow = (at, group) => set((rs) => { rs.splice(at, 0, { group, data: {} }); return rs; });
-  const addGroup = async () => {
-    const name = await askText("Group name?"); if (!name) return;
-    set((rs) => [...rs, ...Array.from({ length: cfg.initial.rows_per_group || 1 }, () => ({ group: name, data: {} }))]);
+  const setGroup = (i, n, key, v) => set((rs) => { for (let k = i; k < i + n; k++) putG(rs[k], key, gIndex(key) === 0, v); return rs; });
+  // A new row repeats the group labels of the row above, so it joins those merged cells; `own` is the column whose group is being extended or started.
+  const blankRow = (above, own, name) => {
+    const row = { group: specs.length ? "" : null, data: {} };
+    specs.forEach((s, k) => putG(row, s.key, k === 0, s.key === own && name != null ? name : above ? getG(above, s.key, k === 0) : ""));
+    return row;
+  };
+  const addRow = (at, own) => set((rs) => { rs.splice(at, 0, blankRow(rs[at - 1], own)); return rs; });
+  const addGroup = async (s) => {
+    const name = await askText(`${cols.find((c) => c.key === s.key)?.name || "Group"} name?`); if (!name) return;
+    set((rs) => [...rs, ...Array.from({ length: s.rows_per_group }, () => blankRow(rs[rs.length - 1], s.key, name))]);
   };
   const font = { fontFamily: cfg.font.name + ", Calibri, Arial, sans-serif", fontSize: cfg.font.size + 3 };
   return (
@@ -59,17 +95,18 @@ export default function Sheet({ cfg, rows, onChange, canEditExisting = true, can
             {rows.map((r, i) => (
               <tr key={r.id ?? `n${i}`} style={{ height: cfg.body.height, background: info[i].fill }}>
                 {cols.map((c) => {
-                  if (c.key === gk) {
-                    if (!info[i].first) return null;
+                  const g = info[i].cells[c.key];
+                  if (g) {
+                    if (!g.first) return null;
                     return (
-                      <td key={c.key} rowSpan={info[i].span} className="lbl" style={{ background: info[i].label, borderTopWidth: 2 }}>
-                        <input aria-label="Group" disabled={!editable(r)} value={r.group || ""} onChange={(e) => setGroup(i, info[i].span, e.target.value)} />
-                        {canAdd && !readOnly && <Button className="add" size="small" icon={<PlusOutlined />} title="Add row to this group" aria-label="Add row to this group" onClick={() => addRow(i + info[i].span, r.group)} />}
+                      <td key={c.key} rowSpan={g.span} className="lbl" style={{ background: g.label, borderTopWidth: 2 }}>
+                        <input aria-label={`${c.name} group`} disabled={!editable(r)} value={getG(r, c.key, gIndex(c.key) === 0)} onChange={(e) => setGroup(i, g.span, c.key, e.target.value)} />
+                        {canAdd && !readOnly && <Button className="add" size="small" icon={<PlusOutlined />} title="Add row to this group" aria-label={`Add row to this ${c.name} group`} onClick={() => addRow(i + g.span, c.key)} />}
                       </td>
                     );
                   }
                   return (
-                    <td key={c.key} style={gk && info[i].first ? { borderTopWidth: 2 } : null}>
+                    <td key={c.key} style={info[i].first ? { borderTopWidth: 2 } : null}>
                       {c.type === "checkbox" ? (
                         <Checkbox aria-label={c.name} disabled={!editable(r)} checked={r.data[c.key] === "true"} onChange={(e) => setCell(i, c.key, e.target.checked ? "true" : "")} />
                       ) : c.type === "dropdown" ? (
@@ -89,8 +126,8 @@ export default function Sheet({ cfg, rows, onChange, canEditExisting = true, can
       </div>
       {!readOnly && canAdd && (
         <div className="flex gap-2 my-3">
-          <Button icon={<PlusOutlined />} onClick={() => addRow(rows.length, gk ? rows[rows.length - 1]?.group ?? "" : null)}>Add row</Button>
-          {gk && <Button onClick={addGroup}>Add group</Button>}
+          <Button icon={<PlusOutlined />} onClick={() => addRow(rows.length, null)}>Add row</Button>
+          {specs.map((s) => <Button key={s.key} onClick={() => addGroup(s)}>{specs.length > 1 ? `Add ${cols.find((c) => c.key === s.key)?.name} group` : "Add group"}</Button>)}
         </div>
       )}
     </>

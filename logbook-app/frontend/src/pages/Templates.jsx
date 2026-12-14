@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Button, Card, Input, InputNumber, Select, Space, Table } from "antd";
 import { ArrowLeftOutlined, ArrowRightOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { api } from "../api";
-import Sheet, { DEFAULT_CONFIG, initialRows } from "../components/Sheet.jsx";
+import Sheet, { DEFAULT_CONFIG, groupSpecs, initialRows, withGroups } from "../components/Sheet.jsx";
 import { ColorField, ErrorAlert, Loading, useConfirm } from "../ui";
 import { Alert } from "antd";
 
@@ -12,12 +12,22 @@ const Num = ({ label, ...p }) => <span className="inline-flex items-center gap-2
 const TYPES = [{ value: "text", label: "Text" }, { value: "dropdown", label: "Dropdown" }, { value: "checkbox", label: "Checkbox" }];
 const ALIGN = ["center", "left", "right"].map((value) => ({ value }));
 
+// Keeps the raw text while typing so a trailing comma isn't swallowed; the parsed list is reported on every change.
+function LabelsInput({ value, onChange }) {
+  const [text, setText] = useState(value.join(", "));
+  return <Input className="flex-1 min-w-[200px]" aria-label="Group labels" placeholder="Group labels, comma separated" value={text}
+    onChange={(e) => { setText(e.target.value); onChange(e.target.value.split(",").map((x) => x.trim()).filter(Boolean)); }} />;
+}
+
 function TableEditor({ t, onChange, onRemove, canRemove }) {
   const c = t.config;
   const cfg = (patch) => onChange({ ...t, config: { ...c, ...patch } });
   const nested = (k, patch) => cfg({ [k]: { ...c[k], ...patch } });
   const col = (i, patch) => cfg({ columns: c.columns.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
   const move = (i, d) => { const a = [...c.columns]; [a[i], a[i + d]] = [a[i + d], a[i]]; cfg({ columns: a }); };
+  const specs = groupSpecs(c).filter((g) => c.columns.some((x) => x.key === g.key && (x.type || "text") === "text"));
+  const setSpecs = (next) => cfg(withGroups(c, next));
+  const setSpec = (key, patch) => setSpecs(specs.map((g) => (g.key === key ? { ...g, ...patch } : g)));
   const pal = (i, patch) => cfg({ groups: c.groups.map((g, j) => (j === i ? { ...g, ...patch } : g)) });
   return (
     <Card className="mb-5" title={<Input aria-label="Table name" value={t.name} onChange={(e) => onChange({ ...t, name: e.target.value })} />} extra={canRemove && <Button danger onClick={onRemove}>Remove table</Button>}>
@@ -26,30 +36,36 @@ function TableEditor({ t, onChange, onRemove, canRemove }) {
         {c.columns.map((x, i) => (
           <div className="flex gap-2 items-center flex-wrap" key={x.key}>
             <Input className="flex-1 min-w-[160px]" aria-label="Column name" value={x.name} onChange={(e) => col(i, { name: e.target.value })} />
-            <Select className="w-32" aria-label="Column type" value={x.type || "text"} options={TYPES} onChange={(type) => col(i, { type, options: type === "dropdown" ? x.options || [] : undefined })} />
+            <Select className="w-32" aria-label="Column type" value={x.type || "text"} options={TYPES} onChange={(type) => cfg({ columns: c.columns.map((y, j) => (j === i ? { ...y, type, options: type === "dropdown" ? y.options || [] : undefined } : y)), ...(type === "text" ? {} : withGroups(c, specs.filter((g) => g.key !== x.key))) })} />
             {x.type === "dropdown" && <Select mode="tags" className="flex-1 min-w-[200px]" aria-label="Dropdown options" placeholder="Type an option and press Enter" tokenSeparators={[","]} open={false} value={x.options || []} onChange={(options) => col(i, { options })} />}
             <InputNumber className="w-24" min={60} aria-label="Width in pixels" value={x.width} onChange={(v) => col(i, { width: v ?? 60 })} />
             <Button icon={<ArrowLeftOutlined />} disabled={i === 0} onClick={() => move(i, -1)} aria-label="Move left" />
             <Button icon={<ArrowRightOutlined />} disabled={i === c.columns.length - 1} onClick={() => move(i, 1)} aria-label="Move right" />
-            <Button danger icon={<DeleteOutlined />} disabled={c.columns.length === 1} onClick={() => cfg({ columns: c.columns.filter((_, j) => j !== i), group_key: c.group_key === x.key ? null : c.group_key })}>Remove</Button>
+            <Button danger icon={<DeleteOutlined />} disabled={c.columns.length === 1} onClick={() => cfg({ columns: c.columns.filter((_, j) => j !== i), ...withGroups({ ...c, columns: c.columns.filter((_, j) => j !== i) }, specs.filter((g) => g.key !== x.key)) })}>Remove</Button>
           </div>
         ))}
         <Button icon={<PlusOutlined />} onClick={() => cfg({ columns: [...c.columns, { key: uid(), name: `Column ${c.columns.length + 1}`, width: 160 }] })}>Add column</Button>
       </Space>
       <h2>Rows</h2>
       <div className="flex gap-3 items-center flex-wrap">
-        <span className="inline-flex items-center gap-2 text-sm">Merged group column
-          <Select className="w-44" value={c.group_key || ""} onChange={(v) => cfg({ group_key: v || null })} options={[{ value: "", label: "None" }, ...c.columns.filter((x) => (x.type || "text") === "text").map((x) => ({ value: x.key, label: x.name }))]} /></span>
-        {c.group_key ? (<>
-          <Input className="flex-1 min-w-[200px]" aria-label="Initial groups" placeholder="Groups, comma separated" value={c.initial.groups.join(", ")} onChange={(e) => nested("initial", { groups: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
-          <Num label="Rows per group" min={1} value={c.initial.rows_per_group} onChange={(v) => nested("initial", { rows_per_group: Math.max(1, v || 1) })} />
-        </>) : <Num label="Starting rows" min={1} value={c.initial.rows} onChange={(v) => nested("initial", { rows: Math.max(1, v || 1) })} />}
+        <span className="inline-flex items-center gap-2 text-sm">Merged group columns
+          <Select mode="multiple" className="min-w-[220px]" aria-label="Merged group columns" placeholder="None" allowClear maxTagCount="responsive" value={specs.map((g) => g.key)}
+            options={c.columns.filter((x) => (x.type || "text") === "text").map((x) => ({ value: x.key, label: x.name }))}
+            onChange={(keys) => setSpecs(keys.map((k) => specs.find((g) => g.key === k) || { key: k, groups: [], rows_per_group: 4 }))} /></span>
+        {!specs.length && <Num label="Starting rows" min={1} value={c.initial.rows} onChange={(v) => nested("initial", { rows: Math.max(1, v || 1) })} />}
       </div>
+      {specs.map((g) => (
+        <div key={g.key} className="flex gap-3 items-center flex-wrap mt-2">
+          <strong className="w-32 truncate">{c.columns.find((x) => x.key === g.key)?.name}</strong>
+          <LabelsInput value={g.groups} onChange={(groups) => setSpec(g.key, { groups })} />
+          <Num label="Rows per group" min={1} value={g.rows_per_group} onChange={(v) => setSpec(g.key, { rows_per_group: Math.max(1, v || 1) })} />
+        </div>
+      ))}
       <h2>Formatting</h2>
       <div className="flex gap-4 items-center flex-wrap mb-3">
         <ColorField label="Header" value={c.header.bg} onChange={(v) => nested("header", { bg: v })} /><ColorField label="Header text" value={c.header.color} onChange={(v) => nested("header", { color: v })} />
-        {!c.group_key && <><ColorField label="Row colour 1" value={c.body.band[0]} onChange={(v) => nested("body", { band: [v, c.body.band[1]] })} /><ColorField label="Row colour 2" value={c.body.band[1]} onChange={(v) => nested("body", { band: [c.body.band[0], v] })} /></>}
-        {c.group_key && c.groups.map((g, i) => <span key={i} className="inline-flex gap-3"><ColorField label={`Group ${i + 1} label`} value={g.label} onChange={(v) => pal(i, { label: v })} /><ColorField label="rows" value={g.band} onChange={(v) => pal(i, { band: v })} /></span>)}
+        {!specs.length && <><ColorField label="Row colour 1" value={c.body.band[0]} onChange={(v) => nested("body", { band: [v, c.body.band[1]] })} /><ColorField label="Row colour 2" value={c.body.band[1]} onChange={(v) => nested("body", { band: [c.body.band[0], v] })} /></>}
+        {specs.length > 0 && c.groups.map((g, i) => <span key={i} className="inline-flex gap-3"><ColorField label={`Group ${i + 1} label`} value={g.label} onChange={(v) => pal(i, { label: v })} /><ColorField label="rows" value={g.band} onChange={(v) => pal(i, { band: v })} /></span>)}
       </div>
       <div className="flex gap-4 items-center flex-wrap">
         <Num label="Header height" value={c.header.height} onChange={(v) => nested("header", { height: v || 0 })} />
