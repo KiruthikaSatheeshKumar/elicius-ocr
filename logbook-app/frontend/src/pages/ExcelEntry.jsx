@@ -3,6 +3,8 @@ import { useNavigate, useParams } from "react-router-dom";
 import { Alert, Button, Space } from "antd";
 import { DownloadOutlined, EditOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, download } from "../api";
+import ColumnTools from "../components/ColumnTools.jsx";
+import FreeSheet from "../components/FreeSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
 import TableBlock, { layoutOf } from "../components/TableBlock.jsx";
 import { ErrorAlert, Field, FormCard, Loading, useAskText } from "../ui";
@@ -48,6 +50,7 @@ export default function ExcelEntry({ user }) {
 
   const p = lb.permission, canEdit = p === "owner" || p === "editor", canAdd = canEdit || p === "contributor";
   const setRows = (tid, rows) => { setLb({ ...lb, tables: lb.tables.map((x) => (x.id === tid ? { ...x, rows } : x)) }); setDirty({ ...dirty, [tid]: true }); setMsg(""); };
+  const setConfig = (tid, config) => setLb((cur) => ({ ...cur, tables: cur.tables.map((x) => (x.id === tid ? { ...x, config } : x)) }));   // rows and unsaved edits are kept
   const changeTables = (tables) => { setLb({ ...lb, tables }); persistLayout(tables); };
   const setLayout = (tid, patch) => changeTables(lb.tables.map((x) => (x.id === tid ? { ...x, config: { ...x.config, layout: { ...layoutOf(x), ...patch } } } : x)));
   // Drop before/after the target table; the flow layout then decides whether they sit side by side or wrap.
@@ -96,7 +99,18 @@ export default function ExcelEntry({ user }) {
               <TableBlock title={x.name} dirty={dirty[x.id]} layout={layout} editable={canEdit} containerRef={gridRef}
                 dragState={{ id: x.id, dragId, overId: over.id, overAfter: over.after, setDragId, setOver }}
                 onDropOn={() => dropOn(x.id)} onLayout={(patch) => setLayout(x.id, patch)}>
-                <Sheet cfg={x.config} rows={x.rows} onChange={canAdd ? (rows) => setRows(x.id, rows) : null} canEditExisting={canEdit} canAdd={canAdd} canDelete={canEdit} />
+                {x.config.kind === "free" ? (
+                  <>
+                    <FreeSheet cfg={x.config} values={x.rows[0]?.data || {}} canOverwrite={canEdit}
+                      onChange={canAdd ? (data) => setRows(x.id, [{ ...(x.rows[0] || { id: null, group: null }), data }]) : null} />
+                    {canAdd && <ColumnTools lbId={lb.id} table={x} onConfig={setConfig} canColumns={canEdit} />}
+                  </>
+                ) : (
+                  <>
+                    <Sheet cfg={x.config} rows={x.rows} onChange={canAdd ? (rows) => setRows(x.id, rows) : null} canEditExisting={canEdit} canAdd={canAdd} canDelete={canEdit} />
+                    {canEdit && <ColumnTools lbId={lb.id} table={x} onConfig={setConfig} />}
+                  </>
+                )}
               </TableBlock>
             </Fragment>
           );

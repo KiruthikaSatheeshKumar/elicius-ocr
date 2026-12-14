@@ -1,6 +1,7 @@
 import { Button, Checkbox, Select } from "antd";
 import { CloseOutlined, PlusOutlined } from "@ant-design/icons";
 import { useAskText } from "../ui";
+import { layoutRegion, regionOf } from "./sheetModel.js";
 
 // Spreadsheet-style table that mirrors the exported Excel/PDF layout (header colours, banding, merged group cells).
 export const DEFAULT_CONFIG = {
@@ -62,9 +63,46 @@ function resolve(rows, cfg, specs) {
   });
 }
 
-export default function Sheet({ cfg, rows, onChange, canEditExisting = true, canAdd = true, canDelete = true }) {
+/** Inline style of a free-form design cell (shared by the entry view and the template canvas). */
+export const designStyle = (cell, cfg) => ({
+  backgroundColor: cell.bg, color: cell.color, fontWeight: cell.bold ? 700 : undefined, fontStyle: cell.italic ? "italic" : undefined,
+  fontSize: (cell.size || cfg.font.size) + 3, textAlign: cell.align || "left", padding: "0 8px", whiteSpace: "pre-wrap",
+  border: cell.border ? "1px solid #000" : "none",
+});
+
+// Drag helper for the resize handles: reports the new size continuously while the pointer moves.
+export function dragSize(e, start, axis, apply) {
+  e.preventDefault(); e.stopPropagation();
+  const from = axis === "x" ? e.clientX : e.clientY;
+  const move = (ev) => apply(Math.round(start + (axis === "x" ? ev.clientX : ev.clientY) - from));
+  const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+}
+
+/** onDesign (template editor only) turns on drag handles: { colWidth(key, px), rowHeight(index, px) }. */
+function ColHead({ c, cfg, rowSpan, onDesign }) {
+  const st = c.style || {};
+  return (
+    <th rowSpan={rowSpan} className={onDesign ? "relative" : undefined} style={{ background: st.hbg || cfg.header.bg, color: st.hcolor || cfg.header.color }}>
+      {c.name}
+      {onDesign && <div role="separator" aria-label="Drag to resize column" className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-white/60 z-10"
+        onPointerDown={(e) => dragSize(e, c.width, "x", (w) => onDesign.colWidth(c.key, Math.max(60, w)))} />}
+    </th>
+  );
+}
+
+export default function Sheet({ cfg, rows, onChange, onDesign = null, canEditExisting = true, canAdd = true, canDelete = true }) {
   const askText = useAskText();
   const specs = groupSpecs(cfg), cols = cfg.columns, info = resolve(rows, cfg, specs), readOnly = !onChange;
+  const title = cfg.title?.text ? cfg.title : null, hg = cfg.header_groups || [];
+  const covered = new Set(hg.flatMap((g) => Array.from({ length: g.span }, (_, k) => g.start + k)));
+  const rowHandleCol = cols.find((c) => !info[0]?.cells[c.key])?.key; // the row-resize handle sits in the first plain column
+  const design = (name) => layoutRegion(regionOf(cfg, name), cols.length).map((row) => (
+    <tr key={`${name}${row.r}`} style={{ height: row.height }}>
+      {row.cells.map(({ c, rowSpan, colSpan, cell }) => <td key={c} rowSpan={rowSpan} colSpan={colSpan} style={designStyle(cell, cfg)}>{cell.t}</td>)}
+      {!readOnly && <td className="x" />}
+    </tr>
+  ));
   const gIndex = (key) => specs.findIndex((s) => s.key === key);
   const set = (fn) => onChange(fn(rows.map((r) => ({ ...r, data: { ...r.data } }))));
   const editable = (r) => !readOnly && (canEditExisting || !r.id);
@@ -87,13 +125,27 @@ export default function Sheet({ cfg, rows, onChange, canEditExisting = true, can
       <div className="sheet-wrap">
         <table className="xl" style={{ ...font, width: cols.reduce((s, c) => s + c.width, 0) + (readOnly ? 0 : 44) }}>
           <colgroup>{cols.map((c) => <col key={c.key} style={{ width: c.width }} />)}{!readOnly && <col style={{ width: 44 }} />}</colgroup>
-          <thead><tr style={{ height: cfg.header.height }}>
-            {cols.map((c) => <th key={c.key} style={{ background: cfg.header.bg, color: cfg.header.color }}>{c.name}</th>)}
-            {!readOnly && <th style={{ border: 0, background: "none" }} />}
-          </tr></thead>
+          <thead>
+            {title && <tr style={{ height: title.height }}><th colSpan={cols.length} style={{ background: title.bg, color: title.color }}>{title.text}</th>{!readOnly && <th style={{ border: 0, background: "none" }} />}</tr>}
+            {design("top")}
+            {hg.length > 0 && (
+              <tr style={{ height: cfg.header.height }}>
+                {cols.map((c, j) => {
+                  const g = hg.find((x) => x.start === j);
+                  if (g) return <th key={c.key} colSpan={g.span} style={{ background: cfg.header.bg, color: cfg.header.color }}>{g.label}</th>;
+                  return covered.has(j) ? null : <ColHead key={c.key} c={c} cfg={cfg} rowSpan={2} onDesign={onDesign} />;
+                })}
+                {!readOnly && <th style={{ border: 0, background: "none" }} />}
+              </tr>
+            )}
+            <tr style={{ height: cfg.header.height }}>
+              {cols.map((c, j) => (hg.length && !covered.has(j) ? null : <ColHead key={c.key} c={c} cfg={cfg} onDesign={onDesign} />))}
+              {!readOnly && <th style={{ border: 0, background: "none" }} />}
+            </tr>
+          </thead>
           <tbody>
             {rows.map((r, i) => (
-              <tr key={r.id ?? `n${i}`} style={{ height: cfg.body.height, background: info[i].fill }}>
+              <tr key={r.id ?? `n${i}`} style={{ height: cfg.row_heights?.[i] ?? cfg.body.height, background: info[i].fill }}>
                 {cols.map((c) => {
                   const g = info[i].cells[c.key];
                   if (g) {
@@ -105,15 +157,22 @@ export default function Sheet({ cfg, rows, onChange, canEditExisting = true, can
                       </td>
                     );
                   }
+                  const st = c.style || {};
+                  const cellStyle = { ...(info[i].first ? { borderTopWidth: 2 } : null), ...(st.bg ? { background: st.bg } : null), ...(st.color ? { color: st.color } : null), ...(st.bold ? { fontWeight: 700 } : null) };
+                  const inStyle = st.align ? { textAlign: st.align } : undefined;
                   return (
-                    <td key={c.key} style={info[i].first ? { borderTopWidth: 2 } : null}>
+                    <td key={c.key} style={cellStyle} className={onDesign ? "relative" : undefined}>
                       {c.type === "checkbox" ? (
                         <Checkbox aria-label={c.name} disabled={!editable(r)} checked={r.data[c.key] === "true"} onChange={(e) => setCell(i, c.key, e.target.checked ? "true" : "")} />
                       ) : c.type === "dropdown" ? (
                         <Select aria-label={c.name} variant="borderless" allowClear className="w-full" disabled={!editable(r)} value={r.data[c.key] || undefined} placeholder=" "
                           options={(c.options || []).map((value) => ({ value }))} onChange={(v) => setCell(i, c.key, v ?? "")} />
                       ) : (
-                        <input aria-label={c.name} disabled={!editable(r)} value={r.data[c.key] ?? ""} onChange={(e) => setCell(i, c.key, e.target.value)} />
+                        <input aria-label={c.name} style={inStyle} disabled={!editable(r)} value={r.data[c.key] ?? ""} onChange={(e) => setCell(i, c.key, e.target.value)} />
+                      )}
+                      {onDesign && c.key === rowHandleCol && (
+                        <div role="separator" aria-label="Drag to resize row" className="absolute left-0 right-0 bottom-0 h-1.5 cursor-row-resize hover:bg-brand-500/40 z-10"
+                          onPointerDown={(e) => dragSize(e, cfg.row_heights?.[i] ?? cfg.body.height, "y", (h) => onDesign.rowHeight(i, Math.max(20, h)))} />
                       )}
                     </td>
                   );
@@ -122,6 +181,7 @@ export default function Sheet({ cfg, rows, onChange, canEditExisting = true, can
               </tr>
             ))}
           </tbody>
+          {regionOf(cfg, "bottom").rows > 0 && <tfoot>{design("bottom")}</tfoot>}
         </table>
       </div>
       {!readOnly && canAdd && (

@@ -1,4 +1,4 @@
-import copy, os, re
+import copy, os, re, uuid
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
@@ -7,7 +7,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from ..core import current_user, get_db, store_path
 from ..models import Logbook, LogbookFile, LogbookRow, LogbookShare, LogbookTable, Template, User
-from ..services import build_pdf, build_xlsx, initial_rows, norm_config
+from ..services import COLUMN_TYPES, build_pdf, norm_free, build_xlsx, free_inputs, initial_rows, norm_config
 
 router = APIRouter(tags=["logbooks"])
 LEVEL = {"viewer": 1, "contributor": 2, "editor": 3, "owner": 4}
@@ -140,6 +140,8 @@ def save_rows(lid: int, tid: int, body: RowsIn, user: User = Depends(current_use
     t = next((x for x in lb.tables if x.id == tid), None)
     if not t:
         raise HTTPException(404, "Table not found")
+    if t.config.get("kind") == "free":
+        return save_free(db, lb, t, body, lv)
     keys = {c["key"] for c in t.config["columns"]}
     gk = t.config["group_key"]
     existing = {r.id: r for r in t.rows}
@@ -169,6 +171,123 @@ def save_rows(lid: int, tid: int, body: RowsIn, user: User = Depends(current_use
         row.group_label = (r.group or "") if gk else None
         new_rows.append(row)
     t.rows = new_rows
+    lb.updated_at = datetime.utcnow()
+    db.commit()
+    return [row_out(r) for r in t.rows]
+
+
+def find_table(lb, tid):
+    t = next((x for x in lb.tables if x.id == tid), None)
+    if not t:
+        raise HTTPException(404, "Table not found")
+    return t
+
+
+def grid_table(lb, tid):
+    t = find_table(lb, tid)
+    if t.config.get("kind") == "free":
+        raise HTTPException(400, "This is a free-cell sheet: add rows and columns to it from the sheet buttons")
+    return t
+
+
+@router.get("/logbooks/{lid}/tables/{tid}/available-columns")  # columns this table does not have yet: from the logbook's other tables and the team's templates
+def available_columns(lid: int, tid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 3)
+    t = find_table(lb, tid)
+    if t.config.get("kind") == "free":   # a sheet has no column list; its labels are the static texts of its cells
+        seen = {str(c["t"]).strip().lower() for c in t.config["free"]["cells"].values() if c.get("t")}
+    else:
+        seen = {c["name"].strip().lower() for c in t.config["columns"]}
+    out = []
+
+    def take(cols, source):
+        for c in cols:
+            name = str(c.get("name", "")).strip()
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                out.append({"name": name, "type": c.get("type") if c.get("type") in COLUMN_TYPES else "text", "options": c.get("options") or [],
+                            "width": c.get("width") or 160, "source": source})
+    for other in lb.tables:
+        if other.id != t.id:
+            take(other.config.get("columns") or [], f"table {other.name}")
+    if lb.team_id:
+        for tpl in db.query(Template).filter(Template.team_id == lb.team_id).order_by(Template.name):
+            for tt in tpl.tables:
+                take(tt.config.get("columns") or [], f"template {tpl.name}")
+    return out
+
+
+class ColumnIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    type: str = "text"
+    options: list[str] = []
+    width: int = Field(160, ge=60, le=800)
+
+
+@router.post("/logbooks/{lid}/tables/{tid}/columns")  # appends a column; existing rows simply have no value in it yet
+def add_column(lid: int, tid: int, body: ColumnIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 3)
+    t = grid_table(lb, tid)
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Give the column a name")
+    if body.type not in COLUMN_TYPES:
+        raise HTTPException(400, "Column type must be text, dropdown or checkbox")
+    if name.lower() in {c["name"].strip().lower() for c in t.config["columns"]}:
+        raise HTTPException(400, f'This table already has a column called "{name}"')
+    col = {"key": uuid.uuid4().hex[:8], "name": name, "width": body.width, "type": body.type}
+    if body.type == "dropdown":
+        col["options"] = list(dict.fromkeys(o.strip() for o in body.options if o.strip()))
+        if not col["options"]:
+            raise HTTPException(400, "A dropdown column needs at least one option")
+    t.config = norm_config({**t.config, "columns": [*t.config["columns"], col]})  # reassign so the JSON change is saved
+    lb.updated_at = datetime.utcnow()
+    db.commit()
+    return {"config": t.config}
+
+
+class SheetIn(BaseModel):
+    free: dict
+
+
+@router.put("/logbooks/{lid}/tables/{tid}/sheet")  # grow a free-cell sheet: new rows/columns are appended, nothing that exists can move or change
+def grow_sheet(lid: int, tid: int, body: SheetIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 2)
+    lv = level(user, lb)
+    t = find_table(lb, tid)
+    if t.config.get("kind") != "free":
+        raise HTTPException(400, "This table is not a free-cell sheet")
+    old, new = t.config["free"], norm_free(body.free)
+    if new["rows"] < old["rows"] or new["cols"] < old["cols"]:
+        raise HTTPException(400, "Rows and columns can be added here, not removed")
+    if lv == 2 and new["cols"] != old["cols"]:
+        raise HTTPException(403, "Contributors can add rows but not columns")
+    inside = lambda k: int(k.split(",")[0]) < old["rows"] and int(k.split(",")[1]) < old["cols"]  # noqa: E731
+    if (any(new["cells"].get(k) != v for k, v in old["cells"].items()) or any(k not in old["cells"] for k in new["cells"] if inside(k))
+            or any(m not in new["merges"] for m in old["merges"]) or any(m not in old["merges"] and m[0] < old["rows"] and m[1] < old["cols"] for m in new["merges"])
+            or any(new["heights"].get(k) != v for k, v in old["heights"].items()) or any(new["widths"].get(k) != v for k, v in old["widths"].items())):
+        raise HTTPException(400, "Existing cells cannot be changed here; only new rows and columns can be added")
+    t.config = norm_config({**t.config, "free": new})  # reassign so the JSON change is saved
+    lb.updated_at = datetime.utcnow()
+    db.commit()
+    return {"config": t.config}
+
+
+def save_free(db, lb, t, body, lv):
+    """A free-cell sheet keeps all its fill-in values in one row, keyed "r,c". Only fill-in cells accept values, and only valid ones."""
+    spec = free_inputs(t.config)
+    data = {k: str(v) for k, v in ((body.rows[0].data if body.rows else {}) or {}).items() if str(v) != ""}
+    for k, v in data.items():
+        c = spec.get(k)
+        if not c:
+            raise HTTPException(400, f"Cell {k} is not a fill-in cell")
+        if (c["input"] == "dropdown" and v not in c.get("options", [])) or (c["input"] == "checkbox" and v != "true") or len(v) > 2000:
+            raise HTTPException(400, f"Invalid value for cell {k}")
+    row = t.rows[0] if t.rows else LogbookRow(position=0)
+    if lv == 2 and any(data.get(k) != v for k, v in (row.data or {}).items() if k in spec):
+        raise HTTPException(403, "Contributors can fill empty cells but cannot change or clear existing entries")
+    row.position, row.data, row.group_label = 0, data, None
+    t.rows = [row]
     lb.updated_at = datetime.utcnow()
     db.commit()
     return [row_out(r) for r in t.rows]

@@ -27,7 +27,7 @@ def fill(t: Template, body: TemplateIn):
     t.tables = []
     for i, x in enumerate(body.tables):
         cfg = norm_config(x.config)
-        if not cfg["columns"]:
+        if cfg["kind"] == "grid" and not cfg["columns"]:
             raise HTTPException(400, f'Table "{x.name}" needs at least one column')
         t.tables.append(TemplateTable(name=x.name, position=i, config=cfg))
 
