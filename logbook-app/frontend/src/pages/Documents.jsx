@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Alert, Button, Input, Space, Table } from "antd";
+import { Alert, Button, Input, Space, Table, Tooltip } from "antd";
+import { EditOutlined } from "@ant-design/icons";
 import { api, download } from "../api";
 import ShareDialog from "../components/ShareDialog.jsx";
 import { ConfirmButton, StatusTag } from "../ui";
@@ -21,10 +22,13 @@ export default function Documents({ user }) {
     { title: "Updated", dataIndex: "updated_at", render: (d) => new Date(d + "Z").toLocaleDateString() },
     { title: "Access", render: (_, lb) => <Space size={4}><StatusTag value={lb.permission} />{lb.shared && lb.owner_id === user.id && <StatusTag value="shared" />}</Space> },
     { title: "Files", render: (_, lb) => lb.files.map((f) => <Button key={f.id} type="link" size="small" onClick={() => download(f).catch((e) => setErr(e.message))}>{f.kind === "original" ? "Original" : f.kind.toUpperCase()}</Button>) },
-    { title: "", render: (_, lb) => lb.owner_id === user.id && (
+    { title: "", render: (_, lb) => (
       <Space>
-        <Button size="small" onClick={() => setSharing(lb)}>Share</Button>
-        <ConfirmButton size="small" danger title={`Delete "${lb.title}" and its files? This cannot be undone.`} onConfirm={() => remove(lb)}>Delete</ConfirmButton>
+        {lb.permission !== "viewer" && <Tooltip title="Edit"><Link to={`/entry/${lb.id}`}><Button size="small" icon={<EditOutlined />} aria-label={`Edit ${lb.title}`} /></Link></Tooltip>}
+        {lb.owner_id === user.id && <>
+          <Button size="small" onClick={() => setSharing(lb)}>Share</Button>
+          <ConfirmButton size="small" danger title={`Delete "${lb.title}" and its files? This cannot be undone.`} onConfirm={() => remove(lb)}>Delete</ConfirmButton>
+        </>}
       </Space>) },
   ];
   return (

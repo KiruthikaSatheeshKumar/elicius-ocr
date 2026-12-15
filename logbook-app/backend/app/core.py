@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     SMTP_USER: str = ""
     SMTP_PASSWORD: str = ""
     SMTP_FROM: str = ""
+    TESSERACT_CMD: str = ""   # full path to tesseract.exe when it is not on PATH; used for every image and scanned-PDF OCR
 
 
 settings = Settings()

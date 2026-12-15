@@ -7,10 +7,21 @@ import ColumnTools from "../components/ColumnTools.jsx";
 import FreeSheet from "../components/FreeSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
 import TableBlock, { layoutOf } from "../components/TableBlock.jsx";
-import { ErrorAlert, Field, FormCard, Loading, useAskText } from "../ui";
-import { Form, Select } from "antd";
+import NewLogbookModal from "../components/NewLogbookModal.jsx";
+import { ErrorAlert, Loading, useAskText } from "../ui";
+import Dashboard from "./Dashboard.jsx";
 
-export default function ExcelEntry({ user }) {
+/** /entry: pick a template and a name in a dialog, then continue on the full editing page. */
+function NewLogbook() {
+  const nav = useNavigate();
+  return <><Dashboard /><NewLogbookModal onClose={() => (window.history.length > 1 ? nav(-1) : nav("/"))} onCreated={(id) => nav(`/entry/${id}`)} /></>;
+}
+
+export default function ExcelEntry(props) {
+  return useParams().id ? <EntryPage {...props} /> : <NewLogbook />;
+}
+
+function EntryPage({ user }) {
   const { id } = useParams(); const nav = useNavigate(); const askText = useAskText();
   const [templates, setTemplates] = useState([]);
   const [lb, setLb] = useState(null); const [dirty, setDirty] = useState({});
@@ -36,16 +47,6 @@ export default function ExcelEntry({ user }) {
   }, [id]);
   useEffect(() => () => clearTimeout(saveTimer.current), []);
 
-  if (!id) return (
-    <FormCard title="Excel Entry" button="Create logbook"
-      onSubmit={async (v) => { const d = await api("/logbooks", { method: "POST", body: { template_id: Number(v.template_id), title: v.title } }); nav(`/entry/${d.id}`); }}>
-      <Form.Item name="template_id" label="Template" rules={[{ required: true, message: "Choose a template" }]}>
-        <Select size="large" placeholder="Choose a template" options={templates.map((t) => ({ value: t.id, label: t.name }))} />
-      </Form.Item>
-      {templates.length === 0 && <Alert type="info" showIcon className="mb-4" message="No templates are available for your team yet. Ask your team head to create one." />}
-      <Field name="title" label="Logbook title" maxLength={150} />
-    </FormCard>
-  );
   if (!lb) return err ? <ErrorAlert error={err} /> : <Loading />;
 
   const p = lb.permission, canEdit = p === "owner" || p === "editor", canAdd = canEdit || p === "contributor";

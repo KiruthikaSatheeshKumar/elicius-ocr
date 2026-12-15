@@ -606,8 +606,20 @@ def parse_excel(path):
     return tables
 
 
-def ocr_image(img):
+def tesseract():
+    """pytesseract configured from TESSERACT_CMD in .env (or PATH when it is empty). Every OCR call goes through here, including background scan jobs."""
     import pytesseract
+    from .core import settings
+    cmd = (settings.TESSERACT_CMD or "").strip().strip('"')
+    if cmd:
+        if not os.path.isfile(cmd):
+            raise RuntimeError(f"TESSERACT_CMD points to a file that does not exist: {cmd}")
+        pytesseract.pytesseract.tesseract_cmd = cmd
+    return pytesseract
+
+
+def ocr_image(img):
+    pytesseract = tesseract()
     d = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
     lines = {}
     for i, w in enumerate(d["text"]):
