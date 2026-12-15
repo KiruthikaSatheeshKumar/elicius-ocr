@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, Card, Checkbox, Input, InputNumber, Segmented, Select, Space, Table } from "antd";
-import { ArrowDownOutlined, ArrowLeftOutlined, ArrowRightOutlined, ArrowUpOutlined, CopyOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, ArrowRightOutlined, CopyOutlined, DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { api } from "../api";
 import FreeCanvas from "../components/FreeCanvas.jsx";
 import FreeSheet from "../components/FreeSheet.jsx";
@@ -24,8 +24,6 @@ function LabelsInput({ value, onChange }) {
     onChange={(e) => { setText(e.target.value); onChange(e.target.value.split(",").map((x) => x.trim()).filter(Boolean)); }} />;
 }
 
-const WIDTHS = [25, 33, 50, 66, 75, 100].map((v) => ({ value: v, label: `${v}%` }));
-const layoutDefaults = (t) => ({ align: "left", width_pct: 100, new_row: false, ...(t.config.layout || {}) });
 
 // A column inserted at `at` shifts merged headers that start at or after it, and widens one that spans across it.
 function shiftGroups(groups, at, by) {
@@ -176,43 +174,6 @@ function SheetEditor({ t, onChange, onRemove, canRemove }) {
   );
 }
 
-/** Arrange the tables of a template: order, width, position in the row, and where a new row starts. New logbooks start with this layout. */
-function SectionLayout({ tables, onChange }) {
-  const patch = (i, p) => onChange(tables.map((t, j) => (j === i ? { ...t, config: { ...t.config, layout: { ...layoutDefaults(t), ...p } } } : t)));
-  const move = (i, d) => { const a = [...tables]; [a[i], a[i + d]] = [a[i + d], a[i]]; onChange(a); };
-  return (
-    <Card className="mb-5" title="Arrange tables">
-      <p className="text-sm text-slate-500 mt-0">Tables sit side by side while their widths fit in one row, and wrap to the next row otherwise. Excel and PDF files follow the same rows. Members can still rearrange their own logbook.</p>
-      <Space direction="vertical" className="w-full">
-        {tables.map((t, i) => {
-          const l = layoutDefaults(t);
-          return (
-            <div key={i} className="flex gap-2 items-center flex-wrap">
-              <strong className="w-40 truncate">{t.name}</strong>
-              <Select className="w-24" aria-label="Width" value={l.width_pct} options={WIDTHS} onChange={(v) => patch(i, { width_pct: v })} />
-              <Segmented value={l.align} onChange={(v) => patch(i, { align: v })} options={["left", "center", "right"]} />
-              <Checkbox checked={l.new_row} onChange={(e) => patch(i, { new_row: e.target.checked })}>Start on a new row</Checkbox>
-              <Button icon={<ArrowUpOutlined />} disabled={i === 0} onClick={() => move(i, -1)} aria-label="Move up" />
-              <Button icon={<ArrowDownOutlined />} disabled={i === tables.length - 1} onClick={() => move(i, 1)} aria-label="Move down" />
-            </div>
-          );
-        })}
-      </Space>
-      <div className="flex flex-wrap gap-2 mt-4 p-2 border border-dashed border-rule rounded-lg" aria-label="Layout preview">
-        {tables.map((t, i) => {
-          const l = layoutDefaults(t);
-          return (
-            <Fragment key={i}>
-              {l.new_row && <div className="basis-full h-0" />}
-              <div className="bg-brand-50 border border-rule rounded px-2 py-3 text-sm truncate" style={{ width: `calc(${l.width_pct}% - ${(8 * (1 - l.width_pct / 100)).toFixed(1)}px)`, marginLeft: l.align !== "left" ? "auto" : 0, marginRight: l.align === "center" ? "auto" : 0 }}>{t.name}</div>
-            </Fragment>
-          );
-        })}
-      </div>
-    </Card>
-  );
-}
-
 export default function Templates() {
   const [list, setList] = useState(null); const [ed, setEd] = useState(null); const [err, setErr] = useState(""); const [msg, setMsg] = useState("");
   const confirm = useConfirm();
@@ -237,7 +198,6 @@ export default function Templates() {
         return <Editor key={i} t={t} canRemove={ed.tables.length > 1} onRemove={() => setEd({ ...ed, tables: ed.tables.filter((_, j) => j !== i) })} onChange={(n) => setEd({ ...ed, tables: ed.tables.map((x, j) => (j === i ? n : x)) })} />;
       })}
       <Button icon={<PlusOutlined />} className="mb-4" onClick={() => setEd({ ...ed, tables: [...ed.tables, newSheet()] })}>Add sheet</Button>
-      {ed.tables.length > 1 && <SectionLayout tables={ed.tables} onChange={(tables) => setEd({ ...ed, tables })} />}
       <ErrorAlert error={err} />
       <Space><Button type="primary" onClick={save}>Save template</Button><Button onClick={() => { setEd(null); setErr(""); }}>Cancel</Button></Space>
     </>

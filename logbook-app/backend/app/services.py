@@ -541,24 +541,83 @@ def _pdf_table(t, width):
     return Table(data, colWidths=widths, rowHeights=heights, repeatRows=hr + 1, style=TableStyle(st))
 
 
+def _pdf_place(t):
+    """(width %, align, new row) the way the logbook page shows a table, including older logbooks that stored {align, width in px}.
+    Used by the PDF only; the Excel export keeps flow_rows / _layout_of."""
+    l = (t.config or {}).get("layout") or {}
+    pct = l.get("width_pct")
+    if pct is None:
+        pct = 100 if l.get("align") == "full" or not l.get("width") else round(_int(l.get("width"), 0, 10**6, 1100) / 1100 * 100)
+    return _int(pct, 15, 100, 100), (l.get("align") if l.get("align") in ("left", "center", "right") else "left"), bool(l.get("new_row"))
+
+
+def pdf_rows(tables):
+    """Group tables into the rows the logbook page shows: side by side while their widths fit in 100%, else a new row."""
+    rows, used = [], 0
+    for t in tables:
+        pct, _, new = _pdf_place(t)
+        if rows and not new and used + pct <= 100:
+            rows[-1].append(t); used += pct
+        else:
+            rows.append([t]); used = pct
+    return rows
+
+
+def _chunks(tbl, width, first, rest):
+    """Cut a table into pieces that each fit one page (the first piece has less room because of the headings above it); header rows repeat."""
+    out, limit = [], first
+    while True:
+        parts = tbl.split(width, limit)
+        if len(parts) < 2:
+            return out + [tbl]
+        out.append(parts[0]); tbl, limit = parts[1], rest
+
+
+def _pdf_row(grp, title, styles, avail, gap, frame_h):
+    """One layout row as a single flowable. Each table gets its page width (the page's formula: P% of the row minus its share of the gap) and
+    its alignment (free space goes to the auto margins, as in the page); tables that fit side by side share the same page.
+    A table taller than the page continues on the next page, still side by side with the others."""
+    places = [_pdf_place(t) for t in grp]
+    widths = [avail * p / 100 - gap * (1 - p / 100) for p, _, _ in places]
+    free = max(0, avail - sum(widths) - gap * (len(grp) - 1))
+    autos = sum((a in ("center", "right")) + (a == "center") for _, a, _ in places)
+    share = free / autos if autos else 0
+    head = [[Paragraph(t.name, styles["Heading3"]), Spacer(1, 4)] if len(grp) > 1 else [] for t in grp]
+    first = frame_h - 140   # room left on the first page under the logbook title and the table names
+    pieces = [_chunks(_pdf_table(t, w), w, first, frame_h - 30) for t, w in zip(grp, widths)]
+    outer_rows = []
+    for k in range(max(len(x) for x in pieces)):
+        cells = []
+        for i, ((_, align, _), w) in enumerate(zip(places, widths)):
+            if align in ("center", "right") and share:
+                cells.append("")
+            cells.append(([*head[i]] if k == 0 else []) + ([pieces[i][k]] if k < len(pieces[i]) else []) or "")
+            if align == "center" and share:
+                cells.append("")
+            if i < len(grp) - 1:
+                cells.append("")
+        outer_rows.append(cells)
+    cols = []
+    for i, ((_, align, _), w) in enumerate(zip(places, widths)):
+        cols += ([share] if align in ("center", "right") and share else []) + [w] + ([share] if align == "center" and share else []) + ([gap] if i < len(grp) - 1 else [])
+    outer = Table(outer_rows, colWidths=cols, hAlign="LEFT")
+    outer.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    return outer
+
+
 def build_pdf(lb, path):
     styles = getSampleStyleSheet()
     doc = SimpleDocTemplate(path, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=28, bottomMargin=28)
     avail, gap, story = landscape(A4)[0] - 48, 12, []
-    for n, grp in enumerate(flow_rows(lb.tables)):  # a page per layout row; tables that sit side by side share it
+    for n, grp in enumerate(pdf_rows(lb.tables)):  # a page per layout row; tables that sit side by side share it
         if n:
             story.append(PageBreak())
-        if len(grp) == 1:
-            story += [Paragraph(f"{lb.title} - {grp[0].name}", styles["Heading2"]), Spacer(1, 8), _pdf_table(grp[0], avail)]
-            continue
-        story += [Paragraph(lb.title, styles["Heading2"]), Spacer(1, 8)]
-        room = avail - gap * (len(grp) - 1)
-        widths = [room * _layout_of(t)[0] / 100 for t in grp]
-        cells = [[Paragraph(t.name, styles["Heading3"]), Spacer(1, 4), _pdf_table(t, w)] for t, w in zip(grp, widths)]
-        outer = Table([cells], colWidths=[w + (gap if k < len(grp) - 1 else 0) for k, w in enumerate(widths)])
-        outer.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
-                                   ("BOTTOMPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
-        story.append(outer)
+        story += [Paragraph(f"{lb.title} - {grp[0].name}" if len(grp) == 1 else lb.title, styles["Heading2"]), Spacer(1, 8)]
+        if len(grp) == 1 and _pdf_place(grp[0])[0] == 100:
+            story.append(_pdf_table(grp[0], avail))
+        else:
+            story.append(_pdf_row(grp, lb.title, styles, avail, gap, landscape(A4)[1] - 56))
     doc.build(story)
 
 

@@ -3,6 +3,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { Alert, Button, Space } from "antd";
 import { DownloadOutlined, EditOutlined, SaveOutlined } from "@ant-design/icons";
 import { api, download } from "../api";
+import ArrangeTables from "../components/ArrangeTables.jsx";
 import ColumnTools from "../components/ColumnTools.jsx";
 import FreeSheet from "../components/FreeSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
@@ -90,7 +91,8 @@ function EntryPage({ user }) {
         {lb.files.filter((f) => f.kind !== "original").map((f) => <Button key={f.id} icon={<DownloadOutlined />} onClick={() => download(f)}>Download {f.kind.toUpperCase()}</Button>)}
       </Space>
       <ErrorAlert error={err} />{msg && <Alert type="success" showIcon message={msg} className="mb-4" />}
-      {canEdit && lb.tables.length > 1 && <p className="text-sm text-slate-500">Drag a table by its handle onto the left or right side of another table to place it there, drag a table's right edge to resize it, and pick its width and position in its header. Tables wrap to the next row when they don't fit. {layoutState === "saving" ? "Saving layout…" : layoutState === "saved" ? "Layout saved." : ""}</p>}
+      {canEdit && lb.tables.length > 1 && <ArrangeTables tables={lb.tables} onChange={changeTables} status={layoutState === "saving" ? "Saving layout…" : layoutState === "saved" ? "Layout saved." : ""} />}
+      {canEdit && lb.tables.length > 1 && <p className="text-sm text-slate-500">Drag a table by its handle onto the left or right side of another table to place it there, drag a table's right edge to resize it, and pick its width and position in its header. Tables wrap to the next row when they don't fit.</p>}
       <div ref={gridRef} className="flex flex-wrap items-start gap-4" onDragOver={(e) => { if (dragId != null && e.target === e.currentTarget) e.preventDefault(); }} onDrop={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); dropAtEnd(); } }}>
         {lb.tables.map((x) => {
           const layout = layoutOf(x);
