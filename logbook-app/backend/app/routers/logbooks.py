@@ -433,6 +433,8 @@ def add_plot(lid: int, body: PlotIn, user: User = Depends(current_user), db: Ses
     if body.kind not in PLOT_KINDS:
         raise HTTPException(400, "Chart type must be bar, line or pie")
     keys = {"c%d" % c for c in range(t.config["free"]["cols"])} if t.config.get("kind") == "free" else {c["key"] for c in t.config["columns"]}
+    if body.x_key == body.y_key:
+        raise HTTPException(400, "Choose different columns for the X and Y axes")
     if body.x_key not in keys or body.y_key not in keys:
         raise HTTPException(400, "Choose columns of the selected table")
     p = LogbookPlot(logbook_id=lb.id, table_id=t.id, x_key=body.x_key, y_key=body.y_key, kind=body.kind, created_by=user.id)

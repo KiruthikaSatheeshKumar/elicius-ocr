@@ -413,7 +413,41 @@ def build_xlsx(lb, path):
         c0 = 1
         for t in grp:
             c0 += _write_xlsx_table(ws, t, c0, 1) + 1
+    xlsx_plots(wb, lb)
     wb.save(path)
+
+
+def xlsx_plots(wb, lb):
+    """A "Plots" sheet: for each saved plot the exact values charted (X category, summed or ordered Y) and a real Excel chart that reads them."""
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+    ws, row = None, 1
+    for p in lb.plots:
+        try:
+            spec = plot_spec(lb, p)
+            if not spec:
+                continue
+            xn, yn, t, labels, values = spec
+            ws = ws or wb.create_sheet("Plots")
+            ws.cell(row, 1, f"{yn} by {xn} - {t.name} ({p.kind})").font = Font(bold=True)
+            ws.cell(row + 1, 1, xn).font = ws.cell(row + 1, 2, yn).font = Font(bold=True)
+            for i, (x, y) in enumerate(zip(labels, values)):
+                ws.cell(row + 2 + i, 1, x); ws.cell(row + 2 + i, 2, y)
+            last = row + 1 + len(values)
+            ch = {"bar": BarChart, "line": LineChart, "pie": PieChart}[p.kind]()
+            ch.title = f"{yn} by {xn}"
+            ch.add_data(Reference(ws, min_col=2, min_row=row + 1, max_row=last), titles_from_data=True)
+            ch.set_categories(Reference(ws, min_col=1, min_row=row + 2, max_row=last))
+            if p.kind != "pie":
+                ch.x_axis.title, ch.y_axis.title = xn, yn
+                ch.x_axis.delete = ch.y_axis.delete = False
+                ch.legend = None
+            ch.width, ch.height = 18, 9
+            ws.add_chart(ch, f"D{row}")
+            row += max(len(values) + 4, 21)
+        except Exception:   # one plot that cannot be drawn must not stop the export
+            continue
+    if ws:
+        ws.column_dimensions["A"].width, ws.column_dimensions["B"].width = 28, 16
 
 
 def _para(txt, d, cfg):
@@ -606,6 +640,130 @@ def _pdf_row(grp, title, styles, avail, gap, frame_h):
     return outer
 
 
+# ---------------- saved plots in the PDF ----------------
+# Same rules as the Plots panel on the entry page (frontend/src/components/Plots.jsx): the values are read from the saved rows when the PDF is made.
+
+def _plot_columns(t) -> list:
+    cfg = t.config
+    if cfg.get("kind") != "free":
+        return [{"key": c["key"], "name": c["name"]} for c in cfg["columns"]]
+    cells, first = (cfg.get("free") or {}).get("cells") or {}, {}
+    for k, cell in cells.items():
+        if cell.get("input"):
+            r, c = (int(x) for x in k.split(","))
+            first[c] = min(first.get(c, r), r)
+    cols = []
+    for c in sorted(first):
+        head = next((cells[f"{r},{c}"]["t"] for r in range(first[c], -1, -1) if cells.get(f"{r},{c}", {}).get("t")), "")
+        cols.append({"key": f"c{c}", "name": head or f"Column {c + 1}"})
+    return cols
+
+
+def _plot_pairs(t, xk, yk) -> list:
+    if t.config.get("kind") != "free":
+        gk = t.config.get("group_key")
+        val = lambda r, k: r.group_label if k == gk else (r.data or {}).get(k)  # noqa: E731
+        return [(val(r, xk), val(r, yk)) for r in t.rows]
+    cells, data = t.config["free"]["cells"], (t.rows[0].data if t.rows else None) or {}
+    cx, cy = int(xk[1:]), int(yk[1:])
+    rows = sorted({int(k.split(",")[0]) for k, c in cells.items() if c.get("input") and int(k.split(",")[1]) in (cx, cy)})
+    return [(data.get(f"{r},{cx}"), data.get(f"{r},{cy}")) for r in rows]
+
+
+def _plot_num(v):
+    if v == "true":
+        return 1.0
+    s = str(v if v is not None else "").replace(",", "").strip()
+    try:
+        n = float(s)
+    except ValueError:
+        return None
+    return n if s and n == n and abs(n) != float("inf") else None
+
+
+def plot_values(t, xk, yk, kind):
+    """(labels, values) of one plot, or None when a column is gone or no row has an X value and a numeric Y value."""
+    keys = {c["key"] for c in _plot_columns(t)}
+    if xk not in keys or yk not in keys:
+        return None
+    pts = [(str(x if x is not None else "").strip(), _plot_num(y)) for x, y in _plot_pairs(t, xk, yk)]
+    pts = [(x, y) for x, y in pts if x and y is not None]
+    if kind != "line":   # bar and pie add up the rows that share an X value
+        sums = {}
+        for x, y in pts:
+            sums[x] = sums.get(x, 0) + y
+        pts = [(x, y) for x, y in sums.items() if kind != "pie" or y > 0]
+    return ([x for x, _ in pts], [y for _, y in pts]) if pts else None
+
+
+def plot_spec(lb, p):
+    """(x name, y name, table, labels, values) for a saved plot, or None when it cannot be drawn (table or column gone, or no valid rows)."""
+    t = next((x for x in lb.tables if x.id == p.table_id), None)
+    if not t or p.x_key == p.y_key:
+        return None
+    names = {c["key"]: c["name"] for c in _plot_columns(t)}
+    data = plot_values(t, p.x_key, p.y_key, p.kind)
+    return (names[p.x_key], names[p.y_key], t, *data) if data else None
+
+
+_PLOT_COLORS = ["#4472C4", "#B8661B", "#1b6b3a", "#a32626", "#6a4c93", "#2a8fa8", "#8a8a2a", "#c2549a"]
+
+
+def plot_drawing(kind, labels, values, xname="", yname="", width=700, height=225):
+    from reportlab.graphics.charts.barcharts import VerticalBarChart
+    from reportlab.graphics.charts.legends import Legend
+    from reportlab.graphics.charts.linecharts import HorizontalLineChart
+    from reportlab.graphics.charts.piecharts import Pie
+    from reportlab.graphics.charts.textlabels import Label
+    from reportlab.graphics.shapes import Drawing, String
+    d = Drawing(width, height)
+    if kind == "pie":
+        pie, total = Pie(), sum(values)
+        pie.x, pie.y, pie.width, pie.height = 20, 15, height - 30, height - 30
+        pie.data = values
+        for i in range(len(values)):
+            pie.slices[i].fillColor = colors.HexColor(_PLOT_COLORS[i % len(_PLOT_COLORS)])
+            pie.slices[i].strokeColor = colors.white
+        d.add(pie)
+        lg = Legend()
+        lg.x, lg.y, lg.alignment, lg.fontSize, lg.columnMaximum = 310, height - 20, "right", 8, 14
+        lg.colorNamePairs = [(colors.HexColor(_PLOT_COLORS[i % len(_PLOT_COLORS)]), f"{labels[i][:30]}: {values[i]:g} ({values[i] / total * 100:.1f}%)") for i in range(len(values))]
+        d.add(lg)
+        return d
+    ch = VerticalBarChart() if kind == "bar" else HorizontalLineChart()
+    ch.x, ch.y, ch.width, ch.height = 62, 70, width - 82, height - 85
+    ch.data = [values]
+    ch.categoryAxis.categoryNames = [x[:18] for x in labels]
+    ch.categoryAxis.labels.angle, ch.categoryAxis.labels.boxAnchor = 40, "ne"
+    ch.categoryAxis.labels.fontSize = ch.valueAxis.labels.fontSize = 7
+    ch.valueAxis.valueMin = min(0, min(values))
+    if kind == "bar":
+        ch.bars[0].fillColor = colors.HexColor(_PLOT_COLORS[0])
+    else:
+        ch.lines[0].strokeColor, ch.lines[0].strokeWidth = colors.HexColor(_PLOT_COLORS[0]), 1.5
+        ch.lines[0].symbol = None
+    d.add(ch)
+    d.add(String(ch.x + ch.width / 2, 6, xname[:60], fontSize=9, textAnchor="middle"))   # X-axis title: the selected X column
+    ylab = Label(); ylab.setOrigin(12, ch.y + ch.height / 2); ylab.angle = 90; ylab.setText(yname[:60]); ylab.fontSize = 9   # Y-axis title: the selected Y column
+    d.add(ylab)
+    return d
+
+
+def pdf_plots(lb, styles) -> list:
+    """Flowables for the logbook's saved plots (nothing when it has none, or none has data yet)."""
+    out = []
+    for p in lb.plots:
+        try:
+            spec = plot_spec(lb, p)
+            if not spec:
+                continue
+            xn, yn, t, labels, values = spec
+            out += [Paragraph(escape(f"{yn} by {xn} - {t.name} ({p.kind})"), styles["Heading3"]), plot_drawing(p.kind, labels, values, xn, yn), Spacer(1, 10)]
+        except Exception:   # one plot that cannot be drawn must not stop the export
+            continue
+    return ([PageBreak(), Paragraph(f"{escape(lb.title)} - Plots", styles["Heading2"]), Spacer(1, 8)] + out) if out else []
+
+
 def build_pdf(lb, path):
     styles = getSampleStyleSheet()
     doc = SimpleDocTemplate(path, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=28, bottomMargin=28)
@@ -618,6 +776,7 @@ def build_pdf(lb, path):
             story.append(_pdf_table(grp[0], avail))
         else:
             story.append(_pdf_row(grp, lb.title, styles, avail, gap, landscape(A4)[1] - 56))
+    story += pdf_plots(lb, styles)
     doc.build(story)
 
 

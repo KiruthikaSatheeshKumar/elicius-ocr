@@ -65,10 +65,11 @@ function Pie({ labels, values }) {
 
 function Plot({ table, xk, yk, kind }) {
   const cols = columnsOf(table), x = cols.find((c) => c.key === xk), y = cols.find((c) => c.key === yk);
+  if (xk === yk) return <p className="text-slate-500">This plot uses the same column for both axes, so it cannot be drawn.</p>;
   if (!x || !y) return <p className="text-slate-500">A column of this plot is no longer in the table.</p>;
   const { labels, values } = build(kind, pairsOf(table, xk, yk));
   if (!values.length) return <p className="text-slate-500">No saved rows with an {x.name} value and a numeric {y.name} value yet.</p>;
-  return kind === "pie" ? <Pie labels={labels} values={values} /> : <Chart labels={labels} series={[{ name: y.name, values }]} kind={kind} />;
+  return kind === "pie" ? <Pie labels={labels} values={values} /> : <Chart labels={labels} series={[{ name: y.name, values }]} kind={kind} xLabel={x.name} yLabel={y.name} />;
 }
 
 /** Plots of this logbook: pick table, X, Y and type to preview; saved plots are stored with the logbook and always redraw from its saved rows. */
@@ -83,7 +84,7 @@ export default function Plots({ lb, dirty, canAdd }) {
   useEffect(() => { api(`/logbooks/${lb.id}/plots`).then(setPlots).catch((e) => setErr(e.message)); }, [lb.id]);
   const table = view(sel.table), cols = useMemo(() => (table ? columnsOf(table) : []), [table]);
   const opts = cols.map((c) => ({ value: c.key, label: c.name }));
-  const ready = table && cols.some((c) => c.key === sel.x) && cols.some((c) => c.key === sel.y);
+  const ready = table && sel.x !== sel.y && cols.some((c) => c.key === sel.x) && cols.some((c) => c.key === sel.y);
 
   const save = async () => {
     setErr("");
@@ -99,8 +100,8 @@ export default function Plots({ lb, dirty, canAdd }) {
       <p className="text-sm text-slate-500 mt-0">Charts use the saved data of this logbook and update when it is saved. Bar and pie charts add up the Y values of rows that share an X value.</p>
       <div className="flex flex-wrap gap-3 items-end">
         <label className="m-0">Table<Select className="w-48 block" value={sel.table} options={lb.tables.map((t) => ({ value: t.id, label: t.name }))} onChange={(v) => { setSel({ ...sel, table: v, x: null, y: null }); setPreview(null); }} /></label>
-        <label className="m-0">X-axis column<Select className="w-48 block" value={sel.x} options={opts} placeholder="Choose" onChange={(x) => setSel({ ...sel, x })} /></label>
-        <label className="m-0">Y-axis column<Select className="w-48 block" value={sel.y} options={opts} placeholder="Choose" onChange={(y) => setSel({ ...sel, y })} /></label>
+        <label className="m-0">X-axis column<Select className="w-48 block" value={sel.x} options={opts.map((o) => ({ ...o, disabled: o.value === sel.y }))} placeholder="Choose" onChange={(x) => setSel({ ...sel, x })} /></label>
+        <label className="m-0">Y-axis column<Select className="w-48 block" value={sel.y} options={opts.map((o) => ({ ...o, disabled: o.value === sel.x }))} placeholder="Choose" onChange={(y) => setSel({ ...sel, y })} /></label>
         <label className="m-0">Chart type<Select className="w-28 block" value={sel.kind} options={KINDS} onChange={(kind) => setSel({ ...sel, kind })} /></label>
         <Button type="primary" disabled={!ready} onClick={() => setPreview({ ...sel })}>Generate preview</Button>
       </div>
