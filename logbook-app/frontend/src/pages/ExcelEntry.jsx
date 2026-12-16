@@ -8,6 +8,7 @@ import ColumnTools from "../components/ColumnTools.jsx";
 import FreeSheet from "../components/FreeSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
 import TableBlock, { layoutOf } from "../components/TableBlock.jsx";
+import Plots from "../components/Plots.jsx";
 import NewLogbookModal from "../components/NewLogbookModal.jsx";
 import { ErrorAlert, Loading, useAskText } from "../ui";
 import Dashboard from "./Dashboard.jsx";
@@ -119,6 +120,7 @@ function EntryPage({ user }) {
           );
         })}
       </div>
+      <Plots lb={lb} dirty={dirty} canAdd={canAdd} />
       {p === "contributor" && <p>As a contributor you can add rows. Existing rows are locked.</p>}
     </>
   );

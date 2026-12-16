@@ -69,6 +69,7 @@ class Logbook(Base):
     tables = relationship("LogbookTable", cascade="all, delete-orphan", order_by="LogbookTable.position")
     files = relationship("LogbookFile", cascade="all, delete-orphan")
     shares = relationship("LogbookShare", cascade="all, delete-orphan")
+    plots = relationship("LogbookPlot", cascade="all, delete-orphan", order_by="LogbookPlot.id")
 
 
 class LogbookTable(Base):
@@ -109,6 +110,18 @@ class LogbookFile(Base):
     filename: Mapped[str] = mapped_column(String)
     path: Mapped[str] = mapped_column(String)
     size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class LogbookPlot(Base):  # a saved chart of one table of this logbook; it stores only the choices, the values are read from the table when drawn
+    __tablename__ = "logbook_plots"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    logbook_id: Mapped[int] = mapped_column(ForeignKey("logbooks.id"))
+    table_id: Mapped[int] = mapped_column(Integer)
+    x_key: Mapped[str] = mapped_column(String)
+    y_key: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String)  # bar | line | pie
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 

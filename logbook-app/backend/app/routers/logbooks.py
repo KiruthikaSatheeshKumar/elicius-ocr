@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from ..core import current_user, get_db, store_path
-from ..models import Logbook, LogbookFile, LogbookRow, LogbookShare, LogbookTable, Template, User
+from ..models import Logbook, LogbookFile, LogbookPlot, LogbookRow, LogbookShare, LogbookTable, Template, User
 from ..services import COLUMN_TYPES, build_pdf, norm_free, build_xlsx, free_inputs, initial_rows, merged_cells, norm_config
 
 router = APIRouter(tags=["logbooks"])
@@ -405,3 +405,46 @@ def set_shares(lid: int, body: SharesIn, user: User = Depends(current_user), db:
     lb.shares = new
     db.commit()
     return shares_out(lb)
+
+
+PLOT_KINDS = ("bar", "line", "pie")
+
+
+class PlotIn(BaseModel):
+    table_id: int
+    x_key: str = Field(min_length=1, max_length=64)
+    y_key: str = Field(min_length=1, max_length=64)
+    kind: str
+
+
+def plot_out(p):
+    return {"id": p.id, "table_id": p.table_id, "x_key": p.x_key, "y_key": p.y_key, "kind": p.kind}
+
+
+@router.get("/logbooks/{lid}/plots")  # saved charts of this logbook only
+def list_plots(lid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return [plot_out(p) for p in load(db, user, lid).plots]
+
+
+@router.post("/logbooks/{lid}/plots")
+def add_plot(lid: int, body: PlotIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 2)
+    t = find_table(lb, body.table_id)
+    if body.kind not in PLOT_KINDS:
+        raise HTTPException(400, "Chart type must be bar, line or pie")
+    keys = {"c%d" % c for c in range(t.config["free"]["cols"])} if t.config.get("kind") == "free" else {c["key"] for c in t.config["columns"]}
+    if body.x_key not in keys or body.y_key not in keys:
+        raise HTTPException(400, "Choose columns of the selected table")
+    p = LogbookPlot(logbook_id=lb.id, table_id=t.id, x_key=body.x_key, y_key=body.y_key, kind=body.kind, created_by=user.id)
+    db.add(p); db.commit()
+    return plot_out(p)
+
+
+@router.delete("/logbooks/{lid}/plots/{pid}")
+def delete_plot(lid: int, pid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 2)
+    p = next((x for x in lb.plots if x.id == pid), None)
+    if not p:
+        raise HTTPException(404, "Plot not found")
+    db.delete(p); db.commit()
+    return {"detail": "Deleted"}
