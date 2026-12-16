@@ -37,14 +37,14 @@ export default function ColumnTools({ lbId, table, onConfig, canColumns = true }
         const used = new Set(Object.values(reg.cells).map((c) => (c.t || "").trim().toLowerCase()));
         for (const s of specs) {
           if (!s.name?.trim()) throw new Error("Give the column a name");
-          if (used.has(s.name.trim().toLowerCase())) throw new Error(`This sheet already has "${s.name.trim()}"`);
+          if (mode === "new" && used.has(s.name.trim().toLowerCase())) throw new Error(`This sheet already has "${s.name.trim()}"`);
           if (s.type === "dropdown" && !(s.options || []).length) throw new Error("A dropdown column needs at least one option");
           if (reg.cols >= 52) throw new Error("A sheet can have up to 52 columns");
           reg = M.appendCol(reg, { name: s.name.trim(), type: s.type, options: s.options || [] }); used.add(s.name.trim().toLowerCase());
         }
         cfg = await grow(reg);
       } else {
-        for (const s of specs) cfg = (await api(`${base}/columns`, { method: "POST", body: { name: s.name, type: s.type, options: s.options || [], width: s.width || 160 } })).config;
+        for (const s of specs) cfg = (await api(`${base}/columns`, { method: "POST", body: { name: s.name, type: s.type, options: s.options || [], width: s.width || 160, duplicate: mode === "existing" } })).config;
       }
       onConfig(table.id, cfg); setMode(null);
     } catch (x) { setErr(x.message); }
@@ -68,7 +68,7 @@ export default function ColumnTools({ lbId, table, onConfig, canColumns = true }
             {form.type === "dropdown" && <Select mode="tags" aria-label="Dropdown options" placeholder="Type an option and press Enter" tokenSeparators={[","]} open={false} value={form.options} onChange={(options) => setForm({ ...form, options })} />}
           </div>
         ) : avail && !avail.length ? (
-          <p>Every column used by this logbook's other tables and your team's templates is already in this table.</p>
+          <p>The original template table has no columns to add.</p>
         ) : (
           <Select mode="multiple" className="w-full" aria-label="Available columns" placeholder={avail ? "Select columns to add" : "Loading…"} loading={!avail} value={picked} onChange={setPicked}
             optionFilterProp="label" options={(avail || []).map((a, i) => ({ value: i, label: `${a.name} (${a.type}) · from ${a.source}` }))} />

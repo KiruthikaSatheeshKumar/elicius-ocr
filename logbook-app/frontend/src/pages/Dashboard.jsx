@@ -11,7 +11,7 @@ const ACTIONS = [
 export default function Dashboard() {
   return (
     <>
-      <h1>Dashboard</h1>
+      <h1><center>Dashboard</center></h1>
       <div className="grid grid-cols-[repeat(auto-fit,minmax(260px,1fr))] gap-5">
         {ACTIONS.map(([to, title, text, icon]) => (
           <Link key={to} to={to}>

@@ -7,7 +7,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from ..core import current_user, get_db, store_path
 from ..models import Logbook, LogbookFile, LogbookRow, LogbookShare, LogbookTable, Template, User
-from ..services import COLUMN_TYPES, build_pdf, norm_free, build_xlsx, free_inputs, initial_rows, norm_config
+from ..services import COLUMN_TYPES, build_pdf, norm_free, build_xlsx, free_inputs, initial_rows, merged_cells, norm_config
 
 router = APIRouter(tags=["logbooks"])
 LEVEL = {"viewer": 1, "contributor": 2, "editor": 3, "owner": 4}
@@ -190,30 +190,44 @@ def grid_table(lb, tid):
     return t
 
 
-@router.get("/logbooks/{lid}/tables/{tid}/available-columns")  # columns this table does not have yet: from the logbook's other tables and the team's templates
+@router.get("/logbooks/{lid}/tables/{tid}/available-columns")  # every column of this table's original in the template the logbook was created from (it may be added again, even if present)
 def available_columns(lid: int, tid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     lb = load(db, user, lid, 3)
     t = find_table(lb, tid)
-    if t.config.get("kind") == "free":   # a sheet has no column list; its labels are the static texts of its cells
-        seen = {str(c["t"]).strip().lower() for c in t.config["free"]["cells"].values() if c.get("t")}
-    else:
-        seen = {c["name"].strip().lower() for c in t.config["columns"]}
     out = []
+
+    def sheet_columns(cfg):  # a free sheet's columns: the header text above each fill-in column, typed by its fill-in cells
+        reg = cfg.get("free") or {}
+        cells, hidden = reg.get("cells") or {}, merged_cells({"merges": reg.get("merges") or []})[0]
+        found = {}
+        for k, cell in cells.items():
+            r, c = (int(x) for x in k.split(","))
+            if cell.get("input") and (r, c) not in hidden:
+                found.setdefault(c, []).append((r, cell))
+        cols = []
+        for c in sorted(found):
+            r0, first = min(found[c], key=lambda x: x[0])
+            head = next((cells[f"{r},{c}"]["t"] for r in range(r0, -1, -1) if cells.get(f"{r},{c}", {}).get("t")), "")
+            cols.append({"name": head, "type": first.get("input"), "options": first.get("options") or [],
+                         "width": (reg.get("widths") or {}).get(str(c)) or 160})
+        return cols
+
+    def cols_of(cfg):
+        return sheet_columns(cfg) if cfg.get("kind") == "free" else cfg.get("columns") or []
 
     def take(cols, source):
         for c in cols:
             name = str(c.get("name", "")).strip()
-            if name and name.lower() not in seen:
-                seen.add(name.lower())
-                out.append({"name": name, "type": c.get("type") if c.get("type") in COLUMN_TYPES else "text", "options": c.get("options") or [],
+            if name:
+                typ = c.get("type") if c.get("type") in COLUMN_TYPES else "text"
+                opts = c.get("options") or []
+                out.append({"name": name, "type": "text" if typ == "dropdown" and not opts else typ, "options": opts,
                             "width": c.get("width") or 160, "source": source})
-    for other in lb.tables:
-        if other.id != t.id:
-            take(other.config.get("columns") or [], f"table {other.name}")
-    if lb.team_id:
-        for tpl in db.query(Template).filter(Template.team_id == lb.team_id).order_by(Template.name):
-            for tt in tpl.tables:
-                take(tt.config.get("columns") or [], f"template {tpl.name}")
+    tpl = db.get(Template, lb.template_id) if lb.template_id else None   # only this table's own table in the template the logbook was created from
+    if tpl:
+        mine = next((x for x in tpl.tables if x.position == t.position and x.name == t.name), None) or next((x for x in tpl.tables if x.position == t.position), None)
+        if mine:
+            take(cols_of(mine.config), f"template table {mine.name}")
     return out
 
 
@@ -222,6 +236,7 @@ class ColumnIn(BaseModel):
     type: str = "text"
     options: list[str] = []
     width: int = Field(160, ge=60, le=800)
+    duplicate: bool = False   # "add existing column": the same name may be added again
 
 
 @router.post("/logbooks/{lid}/tables/{tid}/columns")  # appends a column; existing rows simply have no value in it yet
@@ -233,7 +248,7 @@ def add_column(lid: int, tid: int, body: ColumnIn, user: User = Depends(current_
         raise HTTPException(400, "Give the column a name")
     if body.type not in COLUMN_TYPES:
         raise HTTPException(400, "Column type must be text, dropdown or checkbox")
-    if name.lower() in {c["name"].strip().lower() for c in t.config["columns"]}:
+    if not body.duplicate and name.lower() in {c["name"].strip().lower() for c in t.config["columns"]}:
         raise HTTPException(400, f'This table already has a column called "{name}"')
     col = {"key": uuid.uuid4().hex[:8], "name": name, "width": body.width, "type": body.type}
     if body.type == "dropdown":
