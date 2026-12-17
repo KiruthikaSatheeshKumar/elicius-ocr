@@ -5,7 +5,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from xml.sax.saxutils import escape
-from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Flowable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 DEFAULT = {
     "columns": [], "group_key": None, "group_keys": None,   # group_keys: every merged group column, in column order; group_key is the first one
@@ -405,7 +405,7 @@ def _write_xlsx_table(ws, t, c0, r0):
     return n
 
 
-def build_xlsx(lb, path):
+def build_xlsx(lb, path, plot_images=None):
     """One sheet per row of the layout: a table on its own, or the tables that sit side by side placed next to each other."""
     wb = Workbook(); wb.remove(wb.active)
     for grp in flow_rows(lb.tables):
@@ -413,41 +413,81 @@ def build_xlsx(lb, path):
         c0 = 1
         for t in grp:
             c0 += _write_xlsx_table(ws, t, c0, 1) + 1
-    xlsx_plots(wb, lb)
+    xlsx_plots(wb, lb, plot_images)
     wb.save(path)
 
 
-def xlsx_plots(wb, lb):
-    """A "Plots" sheet: for each saved plot the exact values charted (X category, summed or ordered Y) and a real Excel chart that reads them."""
+def _xl_box_image(raw, name, w, h, head, pad):
+    """PNG of a whole chart box for Excel: the widget name on top, the browser's picture under it (charts with no native Excel equivalent)."""
+    import io
+    from PIL import Image as PILImage, ImageDraw, ImageFont
+    box = PILImage.new("RGB", (w, h), "white")
+    d = ImageDraw.Draw(box)
+    d.rectangle([0, 0, w - 1, h - 1], outline="#cbd5e1")
+    try:
+        font = ImageFont.load_default(size=max(10, int(head * 0.45)))
+    except TypeError:   # an older Pillow has only the small built-in font
+        font = ImageFont.load_default()
+    d.text((pad, head // 2), name[:120], fill="black", font=font, anchor="lm")
+    pic = PILImage.open(io.BytesIO(raw)).convert("RGB").resize((max(1, w - pad), max(1, h - head - pad)))
+    box.paste(pic, (pad // 2, head))
+    out = io.BytesIO()
+    box.save(out, "PNG")
+    return out.getvalue()
+
+
+def xlsx_plots(wb, lb, images=None):
+    """A "Plots" sheet laid out like the Plots board: every chart sits at its saved position and size (1 unit = 1 pixel of a 1000 px wide board) under its name.
+    Bar, line and pie charts with one Y field are real Excel charts reading the exported values (a block of cells to the right of the board);
+    other charts are the browser's picture of the same chart when one was sent."""
     from openpyxl.chart import BarChart, LineChart, PieChart, Reference
-    ws, row = None, 1
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.drawing.spreadsheet_drawing import AbsoluteAnchor
+    from openpyxl.drawing.xdr import XDRPoint2D, XDRPositiveSize2D
+    import io
+    EMU, DATA_COL = 9525, 20
+    boxes, images, ws, row = plot_boxes(lb), images or {}, None, 1
     for p in lb.plots:
         try:
+            st = p.settings or {}
+            b = boxes[p.id]
+            img = plot_image(images[p.id]) if p.id in images else None
             spec = plot_spec(lb, p)
-            if not spec:
+            native = bool(spec) and len(st.get("y_keys") or [p.y_key]) == 1 and st.get("view") != "3d" and (not img or p.kind in ("bar", "stacked_bar", "line", "pie"))
+            if not native and not img:
                 continue
-            xn, yn, t, labels, values = spec
+            name, sub = plot_heading(lb, p)
             ws = ws or wb.create_sheet("Plots")
-            ws.cell(row, 1, f"{yn} by {xn} - {t.name} ({p.kind})").font = Font(bold=True)
-            ws.cell(row + 1, 1, xn).font = ws.cell(row + 1, 2, yn).font = Font(bold=True)
-            for i, (x, y) in enumerate(zip(labels, values)):
-                ws.cell(row + 2 + i, 1, x); ws.cell(row + 2 + i, 2, y)
-            last = row + 1 + len(values)
-            ch = {"bar": BarChart, "line": LineChart, "pie": PieChart}[p.kind]()
-            ch.title = f"{yn} by {xn}"
-            ch.add_data(Reference(ws, min_col=2, min_row=row + 1, max_row=last), titles_from_data=True)
-            ch.set_categories(Reference(ws, min_col=1, min_row=row + 2, max_row=last))
-            if p.kind != "pie":
-                ch.x_axis.title, ch.y_axis.title = xn, yn
-                ch.x_axis.delete = ch.y_axis.delete = False
-                ch.legend = None
-            ch.width, ch.height = 18, 9
-            ws.add_chart(ch, f"D{row}")
-            row += max(len(values) + 4, 21)
+            anchor = AbsoluteAnchor(pos=XDRPoint2D(b["x"] * EMU, b["y"] * EMU), ext=XDRPositiveSize2D(b["w"] * EMU, b["h"] * EMU))
+            if native:
+                xn, yn, t, labels, values = spec
+                ws.cell(row, DATA_COL, plot_title(p, xn, yn, t)).font = Font(bold=True)
+                ws.cell(row + 1, DATA_COL, xn).font = ws.cell(row + 1, DATA_COL + 1, yn).font = Font(bold=True)
+                for i, (x, y) in enumerate(zip(labels, values)):
+                    ws.cell(row + 2 + i, DATA_COL, x); ws.cell(row + 2 + i, DATA_COL + 1, y)
+                last = row + 1 + len(values)
+                kind = _EXPORT_KIND[p.kind]
+                ch = {"bar": BarChart, "line": LineChart, "pie": PieChart}[kind]()
+                ttl = (st.get("title") or "").strip()
+                ch.title = name if not ttl or ttl == name else f"{name}: {ttl}"
+                ch.add_data(Reference(ws, min_col=DATA_COL + 1, min_row=row + 1, max_row=last), titles_from_data=True)
+                ch.set_categories(Reference(ws, min_col=DATA_COL, min_row=row + 2, max_row=last))
+                if kind != "pie":
+                    ch.x_axis.title, ch.y_axis.title = (st.get("x_label") or xn), (st.get("y_label") or yn)
+                    ch.x_axis.delete = ch.y_axis.delete = False
+                    ch.legend = None
+                ch.anchor = anchor
+                ws.add_chart(ch)
+                row += len(values) + 4
+            else:
+                head, pad = round(b["w"] * 0 + BOARD["HEAD"]), BOARD["PAD"]
+                im = XLImage(io.BytesIO(_xl_box_image(img[0], name, b["w"], b["h"], head, pad)))
+                im.anchor = anchor
+                ws.add_image(im)
         except Exception:   # one plot that cannot be drawn must not stop the export
             continue
     if ws:
-        ws.column_dimensions["A"].width, ws.column_dimensions["B"].width = 28, 16
+        ws.column_dimensions["T"].width, ws.column_dimensions["U"].width = 28, 16
 
 
 def _para(txt, d, cfg):
@@ -696,13 +736,22 @@ def plot_values(t, xk, yk, kind):
     return ([x for x, _ in pts], [y for _, y in pts]) if pts else None
 
 
+_EXPORT_KIND = {"bar": "bar", "stacked_bar": "bar", "line": "line", "scatter": "line", "area": "line", "pie": "pie"}   # histogram, heatmap, bubble and box plots stay on screen only
+
+
+def plot_title(p, xn, yn, t):
+    name = ((getattr(p, "settings", None) or {}).get("name") or "").strip()
+    return f"{name} - {t.name} ({p.kind})" if name else f"{yn} by {xn} - {t.name} ({p.kind})"
+
+
 def plot_spec(lb, p):
     """(x name, y name, table, labels, values) for a saved plot, or None when it cannot be drawn (table or column gone, or no valid rows)."""
     t = next((x for x in lb.tables if x.id == p.table_id), None)
-    if not t or p.x_key == p.y_key:
+    kind = _EXPORT_KIND.get(p.kind)
+    if not t or not kind or p.x_key == p.y_key:
         return None
     names = {c["key"]: c["name"] for c in _plot_columns(t)}
-    data = plot_values(t, p.x_key, p.y_key, p.kind)
+    data = plot_values(t, p.x_key, p.y_key, kind)
     return (names[p.x_key], names[p.y_key], t, *data) if data else None
 
 
@@ -749,22 +798,156 @@ def plot_drawing(kind, labels, values, xname="", yname="", width=700, height=225
     return d
 
 
-def pdf_plots(lb, styles) -> list:
-    """Flowables for the logbook's saved plots (nothing when it has none, or none has data yet)."""
-    out = []
+# ---- the Plots board: each chart is a box {x, y, w, h} in units of 1/1000 of the board width (same rules as frontend/src/components/chartModel.js)
+BOARD = {"W": 1000, "HEAD": 30, "PAD": 8, "MIN_W": 200, "MIN_H": 180, "MAX_H": 600, "GAP": 20}
+
+
+def plot_pos(p):
+    """A checked box, or None when p is not one."""
+    if not isinstance(p, dict):
+        return None
+    try:
+        x, y, w, h = (round(float(p[k])) for k in "xywh")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    w = max(BOARD["MIN_W"], min(BOARD["W"], w))
+    return {"x": max(0, min(BOARD["W"] - w, x)), "y": max(0, min(20000, y)), "w": w, "h": max(BOARD["MIN_H"], min(BOARD["MAX_H"], h))}
+
+
+def plot_boxes(lb) -> dict:
+    """{plot id: box}. Plots without a saved box flow into two columns under the placed ones, exactly as on screen."""
+    out, loose = {}, []
+    for p in lb.plots:
+        b = plot_pos((p.settings or {}).get("pos"))
+        if b:
+            out[p.id] = b
+        else:
+            loose.append(p)
+    y0 = max((b["y"] + b["h"] for b in out.values()), default=-BOARD["GAP"]) + BOARD["GAP"]
+    cols, half = [y0, y0], (BOARD["W"] - BOARD["GAP"]) // 2
+    for p in loose:
+        c = 1 if cols[1] < cols[0] else 0
+        try:
+            px = int((p.settings or {}).get("height") or 340)
+        except (TypeError, ValueError):
+            px = 340
+        h = max(BOARD["MIN_H"], min(BOARD["MAX_H"], round(px / 1.2) + BOARD["HEAD"] + BOARD["PAD"]))
+        out[p.id] = {"x": half + BOARD["GAP"] if c else 0, "y": cols[c], "w": half, "h": h}
+        cols[c] += h + BOARD["GAP"]
+    return out
+
+
+def plot_image(data_url, max_bytes=8_000_000):
+    """(png bytes, width, height) from a data URL made by the browser, or None when it is not a sane PNG."""
+    import base64, io
+    from PIL import Image as PILImage
+    try:
+        head, _, b64 = str(data_url).partition(",")
+        if head != "data:image/png;base64" or len(b64) > max_bytes * 4 // 3 + 8:
+            return None
+        raw = base64.b64decode(b64, validate=True)
+        im = PILImage.open(io.BytesIO(raw))
+        im.verify()
+        w, h = im.size
+        return (raw, w, h) if 0 < w <= 8000 and 0 < h <= 8000 and im.format == "PNG" else None
+    except Exception:
+        return None
+
+
+def plot_heading(lb, p):
+    """Name of a saved plot for the PDF: its widget name, else 'Y by X - table (type)'."""
+    t = next((x for x in lb.tables if x.id == p.table_id), None)
+    st = getattr(p, "settings", None) or {}
+    name = (st.get("name") or "").strip()
+    names = {c["key"]: c["name"] for c in _plot_columns(t)} if t else {}
+    ys = ", ".join(names.get(k, k) for k in (st.get("y_keys") or [p.y_key]))
+    by = f" by {names.get(p.x_key, p.x_key)}" if p.x_key else ""
+    kind = p.kind.replace("_", " ")
+    return name or f"{ys}{by}", f"{t.name if t else 'Table removed'} - {kind}"
+
+
+def plot_items(lb, images=None):
+    """What can be drawn for each saved plot, in board order: dicts with the box, the widget name and either the browser's picture or a native drawing."""
+    images, boxes, out = images or {}, plot_boxes(lb), []
     for p in lb.plots:
         try:
-            spec = plot_spec(lb, p)
-            if not spec:
+            img = plot_image(images[p.id]) if p.id in images else None
+            spec = None if img else plot_spec(lb, p)
+            if not img and not spec:
                 continue
-            xn, yn, t, labels, values = spec
-            out += [Paragraph(escape(f"{yn} by {xn} - {t.name} ({p.kind})"), styles["Heading3"]), plot_drawing(p.kind, labels, values, xn, yn), Spacer(1, 10)]
+            name, sub = plot_heading(lb, p)
+            out.append({"plot": p, "box": boxes[p.id], "name": name, "tag": sub, "img": img, "spec": spec})
         except Exception:   # one plot that cannot be drawn must not stop the export
             continue
-    return ([PageBreak(), Paragraph(f"{escape(lb.title)} - Plots", styles["Heading2"]), Spacer(1, 8)] + out) if out else []
+    return sorted(out, key=lambda i: (i["box"]["y"], i["box"]["x"]))
 
 
-def build_pdf(lb, path):
+class _PlotBoard(Flowable):
+    """One page of the Plots board: every chart box at its saved position and size (scaled to the page width), with its name on top and its plot inside."""
+
+    def __init__(self, items, top):
+        super().__init__()
+        self.items, self.top = items, top
+        self.units_high = max(i["box"]["y"] + i["box"]["h"] for i in items) - top
+
+    def wrap(self, aw, ah):
+        self.k = aw / BOARD["W"]
+        self.width, self.height = aw, self.units_high * self.k
+        return self.width, self.height
+
+    def draw(self):
+        import io
+        from reportlab.graphics import renderPDF
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        c, k, H = self.canv, self.k, self.height
+        fit = lambda text, font, size, room: text if stringWidth(text, font, size) <= room else next((text[:n] + "..." for n in range(len(text), 0, -1) if stringWidth(text[:n] + "...", font, size) <= room), "")  # noqa: E731
+        for it in self.items:
+            b = it["box"]
+            x, w, h = b["x"] * k, b["w"] * k, b["h"] * k
+            yb = H - (b["y"] - self.top + b["h"]) * k
+            head, pad = BOARD["HEAD"] * k, BOARD["PAD"] * k
+            c.setStrokeColor(colors.HexColor("#cbd5e1")); c.setFillColor(colors.white)
+            c.roundRect(x, yb, w, h, 4, stroke=1, fill=1)
+            tag = fit(it["tag"], "Helvetica", 7, w * 0.4)
+            c.setFillColor(colors.HexColor("#64748b")); c.setFont("Helvetica", 7)
+            c.drawRightString(x + w - pad, yb + h - head * 0.62, tag)
+            c.setFillColor(colors.black); c.setFont("Helvetica-Bold", 9)
+            c.drawString(x + pad, yb + h - head * 0.62, fit(it["name"], "Helvetica-Bold", 9, w - 3 * pad - stringWidth(tag, "Helvetica", 7)))
+            bx, by, bw, bh = x + pad / 2, yb + pad / 2, w - pad, h - head - pad   # the plot area: the same box the browser drew its picture for
+            if it["img"]:
+                c.drawImage(ImageReader(io.BytesIO(it["img"][0])), bx, by, bw, bh)
+            else:
+                xn, yn, t, labels, values = it["spec"]
+                renderPDF.draw(plot_drawing(_EXPORT_KIND[it["plot"].kind], labels, values, xn, yn, width=bw, height=bh), c, bx, by)
+
+
+def pdf_plots(lb, styles, images=None, frame=(794, 539)) -> list:
+    """The Plots pages of the PDF: the on-screen board (positions, sizes, names), one page after another when it is taller than a page.
+    A chart's picture is the browser's Plotly rendering when given, so every chart type appears; without one only bar, line, pie, scatter and area are drawn here.
+    A chart is never split across pages."""
+    from reportlab.platypus import KeepTogether
+    items = plot_items(lb, images)
+    if not items:
+        return []
+    budget = (frame[1] - 40) / (frame[0] / BOARD["W"])   # units of height that fit under the page heading
+    pages, cur, top = [], [], 0
+    for it in items:
+        b = it["box"]
+        if cur and b["y"] + b["h"] - top > budget:
+            pages.append((cur, top)); cur = []
+        if not cur:
+            top = b["y"]
+        cur.append(it)
+    pages.append((cur, top))
+    out = []
+    for n, (its, t0) in enumerate(pages):
+        title = f"{escape(lb.title)} - Plots" + (f" ({n + 1}/{len(pages)})" if len(pages) > 1 else "")
+        out += [PageBreak(), KeepTogether([Paragraph(title, styles["Heading2"]), Spacer(1, 6), _PlotBoard(its, t0)])]
+    return out
+
+
+def build_pdf(lb, path, plot_images=None):
     styles = getSampleStyleSheet()
     doc = SimpleDocTemplate(path, pagesize=landscape(A4), leftMargin=24, rightMargin=24, topMargin=28, bottomMargin=28)
     avail, gap, story = landscape(A4)[0] - 48, 12, []
@@ -776,7 +959,7 @@ def build_pdf(lb, path):
             story.append(_pdf_table(grp[0], avail))
         else:
             story.append(_pdf_row(grp, lb.title, styles, avail, gap, landscape(A4)[1] - 56))
-    story += pdf_plots(lb, styles)
+    story += pdf_plots(lb, styles, plot_images, (avail, landscape(A4)[1] - 56))
     doc.build(story)
 
 

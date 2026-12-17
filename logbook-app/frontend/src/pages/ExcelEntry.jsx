@@ -8,6 +8,7 @@ import ColumnTools from "../components/ColumnTools.jsx";
 import FreeSheet from "../components/FreeSheet.jsx";
 import Sheet from "../components/Sheet.jsx";
 import TableBlock, { layoutOf } from "../components/TableBlock.jsx";
+import { renderPlotImages } from "../components/plotImages.js";
 import Plots from "../components/Plots.jsx";
 import NewLogbookModal from "../components/NewLogbookModal.jsx";
 import { ErrorAlert, Loading, useAskText } from "../ui";
@@ -79,7 +80,7 @@ function EntryPage({ user }) {
     try { await fn(); setMsg(ok); } catch (x) { setErr(x.message); }
     setBusy(false);
   };
-  const exportFiles = () => run(async () => { await save(); const d = await api(`/logbooks/${lb.id}/export`, { method: "POST" }); setLb((cur) => ({ ...cur, files: d.files })); }, "Saved. PDF and Excel files are in My Documents.");
+  const exportFiles = () => run(async () => { await save(); const plot_images = await renderPlotImages(lb.id, lb.tables); const d = await api(`/logbooks/${lb.id}/export`, { method: "POST", body: { plot_images } }); setLb((cur) => ({ ...cur, files: d.files })); }, "Saved. PDF and Excel files are in My Documents.");
   const rename = async () => { const n = await askText("New title", lb.title); if (n) run(async () => { await api(`/logbooks/${lb.id}`, { method: "PATCH", body: { title: n } }); setLb({ ...lb, title: n }); }, "Renamed."); };
 
   return (

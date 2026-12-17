@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button, Card, Checkbox, Empty, Input, Select, Space, Statistic, Table, Tag, Typography } from "antd";
 import { BulbOutlined, SendOutlined } from "@ant-design/icons";
 import { api } from "../api";
-import Chart from "../components/Chart.jsx";
+import ChartEditor from "../components/ChartEditor.jsx";
+import ChartWidget from "../components/ChartWidget.jsx";
+import { datasetOfResult, defaultConfig } from "../components/chartModel.js";
 import { ErrorAlert, Loading } from "../ui";
 
 const EXAMPLES = [
@@ -32,6 +34,29 @@ function Records({ d }) {
   );
 }
 
+/** The chart of an answer as editable widgets (select, Edit, Duplicate, Remove). They only change how this answer is drawn; nothing is saved. */
+function AnswerCharts({ chart }) {
+  const ds = useMemo(() => datasetOfResult(chart), [chart]);
+  const first = useMemo(() => defaultConfig({ name: chart.title, kind: chart.kind, x_key: "__x", y_keys: chart.series.map((_, i) => `s${i}`) }), [chart]);
+  const [items, setItems] = useState([{ id: 1, cfg: first }]); const [sel, setSel] = useState(null); const [editing, setEditing] = useState(null); const next = useMemo(() => ({ n: 1 }), []);
+  const datasetFor = useCallback(() => ds, [ds]);
+  const add = (cfg) => { const id = ++next.n; setItems((l) => [...l, { id, cfg }]); setSel(id); };
+  return (
+    <div className="space-y-4">
+      {!items.length && <Button onClick={() => add(first)}>Show the chart again</Button>}
+      {items.map((it) => (
+        <Card key={it.id} title={it.id === 1 ? chart.title : undefined} styles={it.id === 1 ? undefined : { body: { padding: 12 } }}>
+          <ChartWidget config={it.cfg} dataset={ds} subtitle="Insights result" selected={sel === it.id} onSelect={() => setSel(sel === it.id ? null : it.id)} canEdit
+            onEdit={() => setEditing({ ...it.cfg, id: it.id })} onDuplicate={() => add({ ...it.cfg, name: `${it.cfg.name || chart.title} (copy)`, colors: [...it.cfg.colors], y_keys: [...it.cfg.y_keys] })}
+            onRemove={() => { setItems((l) => l.filter((x) => x.id !== it.id)); setSel(null); }} />
+        </Card>
+      ))}
+      {editing && <ChartEditor open title="Edit Widget" initial={editing} tables={null} datasetFor={datasetFor} source="Insights result"
+        onSave={(cfg) => { setItems((l) => l.map((x) => (x.id === cfg.id ? { id: x.id, cfg } : x))); setEditing(null); }} onCancel={() => setEditing(null)} />}
+    </div>
+  );
+}
+
 function Answer({ r }) {
   if (!r.found) return <Card className="mb-5"><Empty description={r.message || "No matching data found."} /></Card>;
   return (
@@ -42,7 +67,7 @@ function Answer({ r }) {
         <Space size={[6, 6]} wrap>{r.chips.map((c, i) => <Tag key={i} color="geekblue" bordered={false}>{c.label}: {c.value}</Tag>)}</Space>
         {r.kpis.length > 0 && <div className="grid grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-4 mt-4">{r.kpis.map((k) => <Statistic key={k.label} title={k.label} value={k.value} valueStyle={{ fontSize: 20 }} />)}</div>}
       </Card>
-      {r.chart && <Card title={r.chart.title}><Chart labels={r.chart.labels} series={r.chart.series} kind={r.chart.kind} /></Card>}
+      {r.chart && <AnswerCharts key={JSON.stringify(r.chart)} chart={r.chart} />}
       {r.tables.map((t) => (
         <Card key={t.title} title={t.title} styles={{ body: { padding: 0 } }}>
           <Table size="small" pagination={{ pageSize: 15, hideOnSinglePage: true }} scroll={{ x: true }} dataSource={t.rows.map((row, i) => ({ key: i, row }))}

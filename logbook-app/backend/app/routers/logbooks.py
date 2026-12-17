@@ -7,7 +7,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from ..core import current_user, get_db, store_path
 from ..models import Logbook, LogbookFile, LogbookPlot, LogbookRow, LogbookShare, LogbookTable, Template, User
-from ..services import COLUMN_TYPES, build_pdf, norm_free, build_xlsx, free_inputs, initial_rows, merged_cells, norm_config
+from ..services import COLUMN_TYPES, build_pdf, plot_pos, norm_free, build_xlsx, free_inputs, initial_rows, merged_cells, norm_config
 
 router = APIRouter(tags=["logbooks"])
 LEVEL = {"viewer": 1, "contributor": 2, "editor": 3, "owner": 4}
@@ -340,15 +340,20 @@ def save_layout(lid: int, body: LayoutIn, user: User = Depends(current_user), db
     return [{"id": t.id, "position": t.position, "layout": t.config.get("layout")} for t in lb.tables]
 
 
+class ExportIn(BaseModel):
+    plot_images: dict[int, str] = Field(default_factory=dict, max_length=60)   # plot id -> PNG data URL drawn by the browser's Plotly (PDF only)
+
+
 @router.post("/logbooks/{lid}/export")  # builds Excel + PDF and keeps them under My Documents
-def export(lid: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def export(lid: int, body: ExportIn | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
     lb = load(db, user, lid, 3)
+    images = {k: v for k, v in (body.plot_images if body else {}).items() if any(p.id == k for p in lb.plots)}
     for f in [f for f in lb.files if f.kind in ("pdf", "xlsx")]:
         if os.path.exists(f.path):
             os.remove(f.path)
         lb.files.remove(f)
     base = re.sub(r"[^\w .-]", "_", lb.title)[:80]
-    for ext, fn in (("xlsx", build_xlsx), ("pdf", build_pdf)):
+    for ext, fn in (("xlsx", lambda l, p: build_xlsx(l, p, images)), ("pdf", lambda l, p: build_pdf(l, p, images))):
         path = store_path(f"logbooks/{lb.id}", ext)
         fn(lb, path)
         lb.files.append(LogbookFile(kind=ext, filename=f"{base}.{ext}", path=path, size=os.path.getsize(path)))
@@ -407,18 +412,46 @@ def set_shares(lid: int, body: SharesIn, user: User = Depends(current_user), db:
     return shares_out(lb)
 
 
-PLOT_KINDS = ("bar", "line", "pie")
+PLOT_KINDS = ("bar", "line", "pie", "stacked_bar", "scatter", "area", "histogram", "heatmap", "bubble", "box")
+HEX = re.compile(r"#[0-9A-Fa-f]{6}")
 
 
 class PlotIn(BaseModel):
     table_id: int
-    x_key: str = Field(min_length=1, max_length=64)
-    y_key: str = Field(min_length=1, max_length=64)
+    x_key: str = Field("", max_length=64)   # empty only for a histogram, which needs no X field
+    y_key: str = Field(min_length=1, max_length=64)   # the first Y field; all of them are in settings.y_keys
     kind: str
+    settings: dict | None = None
+
+
+def plot_settings(body: PlotIn, keys: set) -> dict:
+    """Only known settings are kept, each checked; the fields must belong to the table and X can never be one of the Y fields."""
+    s = body.settings or {}
+    ys = [k for k in dict.fromkeys(s.get("y_keys") or [body.y_key]) if isinstance(k, str)][:8]
+    if body.y_key not in ys:
+        ys.insert(0, body.y_key)
+    if body.x_key in ys or not set(ys) <= keys or (body.x_key and body.x_key not in keys) or (not body.x_key and body.kind != "histogram"):
+        raise HTTPException(400, "Choose different columns of the selected table for the X and Y axes")
+    text = lambda k, n: str(s.get(k) or "")[:n]  # noqa: E731
+    out = {"y_keys": ys, "name": text("name", 100), "title": text("title", 200), "x_label": text("x_label", 100), "y_label": text("y_label", 100),
+           "legend": bool(s.get("legend", True)), "grid": bool(s.get("grid", True)), "view": "3d" if s.get("view") == "3d" else "2d"}
+    try:
+        out["height"] = max(200, min(900, int(s.get("height") or 340)))
+    except (TypeError, ValueError):
+        out["height"] = 340
+    pos = plot_pos(s.get("pos"))
+    if pos:
+        out["pos"] = pos   # where the chart sits on the Plots board (units of 1/1000 of the board width); the exports reproduce it
+    out["colors"] = [c for c in (s.get("colors") or [])[:8] if isinstance(c, str) and HEX.fullmatch(c)]
+    return out
 
 
 def plot_out(p):
-    return {"id": p.id, "table_id": p.table_id, "x_key": p.x_key, "y_key": p.y_key, "kind": p.kind}
+    return {"id": p.id, "table_id": p.table_id, "x_key": p.x_key, "y_key": p.y_key, "kind": p.kind, "settings": p.settings}
+
+
+def plot_keys(t):
+    return {"c%d" % c for c in range(t.config["free"]["cols"])} if t.config.get("kind") == "free" else {c["key"] for c in t.config["columns"]}
 
 
 @router.get("/logbooks/{lid}/plots")  # saved charts of this logbook only
@@ -431,14 +464,23 @@ def add_plot(lid: int, body: PlotIn, user: User = Depends(current_user), db: Ses
     lb = load(db, user, lid, 2)
     t = find_table(lb, body.table_id)
     if body.kind not in PLOT_KINDS:
-        raise HTTPException(400, "Chart type must be bar, line or pie")
-    keys = {"c%d" % c for c in range(t.config["free"]["cols"])} if t.config.get("kind") == "free" else {c["key"] for c in t.config["columns"]}
-    if body.x_key == body.y_key:
-        raise HTTPException(400, "Choose different columns for the X and Y axes")
-    if body.x_key not in keys or body.y_key not in keys:
-        raise HTTPException(400, "Choose columns of the selected table")
-    p = LogbookPlot(logbook_id=lb.id, table_id=t.id, x_key=body.x_key, y_key=body.y_key, kind=body.kind, created_by=user.id)
+        raise HTTPException(400, "Unknown chart type")
+    p = LogbookPlot(logbook_id=lb.id, table_id=t.id, x_key=body.x_key, y_key=body.y_key, kind=body.kind, settings=plot_settings(body, plot_keys(t)), created_by=user.id)
     db.add(p); db.commit()
+    return plot_out(p)
+
+
+@router.put("/logbooks/{lid}/plots/{pid}")  # edit one saved chart; the others are untouched
+def update_plot(lid: int, pid: int, body: PlotIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    lb = load(db, user, lid, 2)
+    p = next((x for x in lb.plots if x.id == pid), None)
+    if not p:
+        raise HTTPException(404, "Plot not found")
+    t = find_table(lb, body.table_id)
+    if body.kind not in PLOT_KINDS:
+        raise HTTPException(400, "Unknown chart type")
+    p.table_id, p.x_key, p.y_key, p.kind, p.settings = t.id, body.x_key, body.y_key, body.kind, plot_settings(body, plot_keys(t))
+    db.commit()
     return plot_out(p)
 
 

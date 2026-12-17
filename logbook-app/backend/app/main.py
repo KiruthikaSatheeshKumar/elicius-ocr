@@ -6,9 +6,18 @@ from .models import User
 from .routers import admin, auth, insights, logbooks, scan, templates
 
 
+def add_plot_settings():
+    """logbook_plots was created before charts had settings: add the one new column if it is missing (nothing is changed or deleted)."""
+    from sqlalchemy import inspect, text
+    if "settings" not in {c["name"] for c in inspect(engine).get_columns("logbook_plots")}:
+        with engine.begin() as con:
+            con.execute(text("ALTER TABLE logbook_plots ADD COLUMN settings " + ("JSONB" if engine.dialect.name == "postgresql" else "JSON")))
+
+
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(bind=engine)
+    add_plot_settings()
     insights.setup()  # read-only view, helper functions and indexes; no data is touched
     db = SessionLocal()
     if not db.query(User).filter_by(role="admin").first():

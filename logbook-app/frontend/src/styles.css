@@ -32,5 +32,4 @@
   .xl td .ant-select { @apply w-full; }
   .xl td .ant-checkbox-wrapper { @apply justify-center; }
   .xl td.x { @apply w-11 border-0 bg-transparent; }
-  svg.chart text { @apply text-[11px]; fill: #1e293b; }
 }

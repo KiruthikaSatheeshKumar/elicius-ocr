@@ -120,7 +120,8 @@ class LogbookPlot(Base):  # a saved chart of one table of this logbook; it store
     table_id: Mapped[int] = mapped_column(Integer)
     x_key: Mapped[str] = mapped_column(String)
     y_key: Mapped[str] = mapped_column(String)
-    kind: Mapped[str] = mapped_column(String)  # bar | line | pie
+    kind: Mapped[str] = mapped_column(String)  # bar | line | pie | stacked_bar | scatter | area | histogram | heatmap | bubble | box
+    settings: Mapped[dict | None] = mapped_column(JB, nullable=True)  # name, y_keys, view, title, labels, legend, grid, colors, height; plots saved earlier have none
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
