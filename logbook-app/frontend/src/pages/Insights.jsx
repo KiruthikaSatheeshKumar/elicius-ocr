@@ -8,14 +8,6 @@ import ChartWidget from "../components/ChartWidget.jsx";
 import { datasetOfResult, defaultConfig } from "../components/chartModel.js";
 import { ErrorAlert, Loading } from "../ui";
 
-const EXAMPLES = [
-  "Which machines have pending maintenance?",
-  "Compare monthly production across selected logbooks",
-  "Show all completed activities",
-  "Which spare parts were used most frequently?",
-  "Calculate the total maintenance cost",
-  "Summarize the selected logbooks",
-];
 
 function Records({ d }) {
   const names = []; d.rows.forEach((r) => r.cells.forEach(([n]) => !names.includes(n) && names.push(n)));
@@ -84,8 +76,23 @@ function Answer({ r }) {
 
 function Ask() {
   const [opts, setOpts] = useState(null); const [tpl, setTpl] = useState(null); const [sel, setSel] = useState([]);
+  const [cols, setCols] = useState([]);
   const [q, setQ] = useState(""); const [res, setRes] = useState(null); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
   useEffect(() => { api("/insights/filters").then(setOpts).catch((e) => setErr(e.message)); }, []);
+  useEffect(() => {   // suggestions come from the columns of the selected logbooks, so every one of them can be answered from the data
+    if (!sel.length) { setCols([]); return; }
+    let live = true; api(`/insights/columns?ids=${sel.join(",")}`).then((c) => live && setCols(c)).catch(() => live && setCols([]));
+    return () => { live = false; };
+  }, [sel]);
+  const examples = useMemo(() => {
+    const filled = cols.filter((c) => c.filled), num = filled.filter((c) => c.type === "number"), txt = filled.filter((c) => c.type === "text");
+    const out = ["Summarize the selected logbooks", "How many entries are there?"];
+    if (num[0]) out.push(`Total ${num[0].name.trim()}`, `Average ${num[0].name.trim()}`, `Highest ${num[0].name.trim()}`);
+    if (num[1]) out.push(`Compare ${num[0].name.trim()} and ${num[1].name.trim()}`);
+    if (txt[0]) out.push(`Which ${txt[0].name.trim()} appears most frequently?`);
+    if (txt[0] && num[0]) out.push(`${num[0].name.trim()} by ${txt[0].name.trim()}`);
+    return out;
+  }, [cols]);
   const list = useMemo(() => (opts && tpl ? opts.logbooks.filter((l) => l.template_id === tpl) : []), [opts, tpl]);
   if (!opts) return err ? <ErrorAlert error={err} /> : <Loading />;
 
@@ -120,7 +127,7 @@ function Ask() {
         <label>Your question</label>
         <Input.TextArea rows={3} maxLength={500} showCount value={q} onChange={(e) => setQ(e.target.value)} disabled={!sel.length}
           placeholder="Ask anything about your selected logbooks..." onPressEnter={(e) => { if (!e.shiftKey && q.trim().length > 2 && sel.length && !busy) { e.preventDefault(); ask(); } }} />
-        <Space size={[6, 6]} wrap className="mt-3"><BulbOutlined className="text-brand-600" />{EXAMPLES.map((x) => <Tag key={x} className="cursor-pointer" onClick={() => sel.length && setQ(x)}>{x}</Tag>)}</Space>
+        <Space size={[6, 6]} wrap className="mt-3"><BulbOutlined className="text-brand-600" />{examples.map((x) => <Tag key={x} className="cursor-pointer" onClick={() => sel.length && setQ(x)}>{x}</Tag>)}</Space>
         <div className="mt-4"><Button type="primary" size="large" icon={<SendOutlined />} loading={busy} disabled={!sel.length || q.trim().length < 3} onClick={ask}>Ask</Button></div>
       </Card>
       <ErrorAlert error={err} />

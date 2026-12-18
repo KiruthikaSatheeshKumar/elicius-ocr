@@ -42,13 +42,8 @@ export default function App() {
     <>
       <header className="bar">
         <Link className="brand" to="/">
-          <svg className="logo" viewBox="0 0 48 48" aria-hidden="true">
-            <rect width="48" height="48" rx="12" fill="#fff" />
-            <path d="M14 11h16a4 4 0 0 1 4 4v22H18a4 4 0 0 1-4-4V11z" fill="#4f46e5" />
-            <path d="M14 33a4 4 0 0 1 4-4h16v8H18a4 4 0 0 1-4-4z" fill="#818cf8" />
-            <path d="M20 17h9M20 22h9" stroke="#fff" strokeWidth="2.2" strokeLinecap="round" />
-          </svg>
-          <span>Logbook</span>
+        <img src="/company-logo.png" alt="Company Logo" className="logo" /> 
+          <span>logbook</span>
         </Link>
         <Dropdown trigger={["click"]} placement="bottomRight" menu={{ items: [
           { key: "who", disabled: true, label: <div className="text-ink"><strong>{user.full_name}</strong><br /><span className="text-xs">{user.role.replace("_", " ")}</span></div> },

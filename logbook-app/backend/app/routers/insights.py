@@ -1,7 +1,8 @@
 """Query and analysis across all logbooks the user may see.
 
 Everything reads from the read-only view `logbook_cells`: one line per (row, column) with the REAL column
-name (looked up from each logbook table's config), so manual and scanned logbooks can be queried together.
+name (looked up from each logbook table's config; for a free-form sheet the header above the fill-in cells), so grid and free-form
+tables, manual and scanned logbooks can be queried together.
 No existing table or row is changed.
 """
 import re
@@ -34,10 +35,29 @@ DDL = [
         EXCEPTION WHEN others THEN RETURN NULL;
         END $$""",
     "DROP VIEW IF EXISTS logbook_cells",
+    # Two kinds of tables feed the view. Grid tables: one line per (row, column) of the table's columns.
+    # Free-form sheets: one line per fill-in cell. Its column is the sheet column c (key 'c<c>'), named by the header text found
+    # going up from the first fill-in cell of that column (the same rule as the Plots feature, see columnsOf in chartModel.js);
+    # its row is the sheet row, given the row_id  logbook_rows.id * 100000 + sheet row  so that every sheet row is a row of its own.
     r"""CREATE VIEW logbook_cells AS
+        WITH fill AS (
+            SELECT t.id AS table_id, e.key AS k, split_part(e.key, ',', 1)::int AS rr, split_part(e.key, ',', 2)::int AS cc, t.config->'free'->'cells' AS cells
+            FROM logbook_tables t
+            CROSS JOIN LATERAL jsonb_each(CASE WHEN t.config->>'kind' = 'free' AND jsonb_typeof(t.config->'free'->'cells') = 'object'
+                                               THEN t.config->'free'->'cells' ELSE '{}'::jsonb END) e
+            WHERE coalesce(e.value->>'input', '') NOT IN ('', 'false') AND e.key ~ '^[0-9]+,[0-9]+$'
+        ), fcol AS (
+            SELECT f.table_id, f.cc, MIN(f.rr) AS r0, (array_agg(f.cells))[1] AS cells FROM fill f GROUP BY f.table_id, f.cc
+        ), fname AS (
+            SELECT c.table_id, c.cc,
+                   coalesce((SELECT c.cells->(g::text || ',' || c.cc::text)->>'t' FROM generate_series(c.r0, 0, -1) g
+                             WHERE coalesce(c.cells->(g::text || ',' || c.cc::text)->>'t', '') <> '' ORDER BY g DESC LIMIT 1),
+                            'Column ' || (c.cc + 1)::text) AS name
+            FROM fcol c
+        )
         SELECT lb.id AS logbook_id, lb.title AS logbook_title, lb.source, lb.owner_id, lb.team_id, lb.template_id,
                tp.name AS template_name, tm.name AS team_name, lb.created_at::date AS logbook_date,
-               t.id AS table_id, t.name AS table_name, r.id AS row_id, r.position AS row_position, r.group_label,
+               t.id AS table_id, t.name AS table_name, r.id::bigint AS row_id, r.position AS row_position, r.group_label,
                COALESCE(r.data <> '{}'::jsonb, false) AS row_has_data,
                c.ord::int AS column_position, c.col->>'key' AS column_key, c.col->>'name' AS column_name,
                lower(btrim(regexp_replace(c.col->>'name', '\s+', ' ', 'g'))) AS column_name_norm,
@@ -50,7 +70,22 @@ DDL = [
         LEFT JOIN teams tm ON tm.id = lb.team_id
         CROSS JOIN LATERAL jsonb_array_elements(
             CASE WHEN jsonb_typeof(t.config->'columns') = 'array' THEN t.config->'columns' ELSE '[]'::jsonb END
-        ) WITH ORDINALITY AS c(col, ord)""",
+        ) WITH ORDINALITY AS c(col, ord)
+        UNION ALL
+        SELECT lb.id, lb.title, lb.source, lb.owner_id, lb.team_id, lb.template_id,
+               tp.name, tm.name, lb.created_at::date,
+               t.id, t.name, r.id::bigint * 100000 + f.rr, f.rr, NULL::text,
+               EXISTS (SELECT 1 FROM fill f2 WHERE f2.table_id = f.table_id AND f2.rr = f.rr AND btrim(coalesce(r.data->>f2.k, '')) <> ''),
+               f.cc + 1, 'c' || f.cc::text, n.name,
+               lower(btrim(regexp_replace(n.name, '\s+', ' ', 'g'))),
+               r.data->>f.k
+        FROM fill f
+        JOIN fname n ON n.table_id = f.table_id AND n.cc = f.cc
+        JOIN logbook_tables t ON t.id = f.table_id
+        JOIN logbooks lb ON lb.id = t.logbook_id
+        JOIN logbook_rows r ON r.table_id = t.id
+        LEFT JOIN templates tp ON tp.id = lb.template_id
+        LEFT JOIN teams tm ON tm.id = lb.team_id""",
     # PostgreSQL does not index foreign keys by itself; these make the joins above fast
     "CREATE INDEX IF NOT EXISTS ix_logbook_rows_table ON logbook_rows (table_id)",
     "CREATE INDEX IF NOT EXISTS ix_logbook_tables_logbook ON logbook_tables (logbook_id)",
@@ -205,16 +240,35 @@ def fl(x):
 
 
 # ---------------------------------------------------------------- endpoints
+# Every logbook, whether or not it has data yet (alias v has the columns access_sql needs)
+LOGBOOKS = """FROM (SELECT l.id AS logbook_id, l.title AS logbook_title, l.created_at::date AS logbook_date, l.source, l.owner_id, l.team_id,
+                      l.template_id, tp.name AS template_name FROM logbooks l LEFT JOIN templates tp ON tp.id = l.template_id) v"""
+
+
 @router.get("/filters")
 def filter_options(user: User = Depends(current_user), db: Session = Depends(get_db)):
     need_pg(); p: dict = {}
     base = f"FROM logbook_cells v WHERE {access_sql(user, p)}"
-    lbs = run(db, f"SELECT DISTINCT v.logbook_id AS id, v.logbook_title AS title, v.logbook_date AS date, v.source, v.template_id, v.team_id {base} ORDER BY v.logbook_date DESC, v.logbook_id DESC", p)
-    tpl = run(db, f"SELECT DISTINCT v.template_id AS id, v.template_name AS name {base} AND v.template_id IS NOT NULL ORDER BY 2", p)
+    mine = f"{LOGBOOKS} WHERE {access_sql(user, p)}"
+    lbs = run(db, f"SELECT v.logbook_id AS id, v.logbook_title AS title, v.logbook_date AS date, v.source, v.template_id, v.team_id {mine} ORDER BY v.logbook_date DESC, v.logbook_id DESC", p)
+    tpl = run(db, f"SELECT DISTINCT v.template_id AS id, v.template_name AS name {mine} AND v.template_id IS NOT NULL ORDER BY 2", p)
     teams = run(db, f"SELECT DISTINCT v.team_id AS id, v.team_name AS name {base} AND v.team_id IS NOT NULL ORDER BY 2", p)
     tables = run(db, f"SELECT DISTINCT v.table_name AS name {base} ORDER BY 1", p)
     return {"logbooks": [{**r, "date": str(r["date"])} for r in lbs], "templates": [dict(r) for r in tpl],
             "teams": [dict(r) for r in teams], "tables": [r["name"] for r in tables]}
+
+
+@router.get("/columns")  # columns of the selected logbooks (under the user's access), to suggest questions that fit the data
+def selected_columns(ids: str = "", user: User = Depends(current_user), db: Session = Depends(get_db)):
+    need_pg()
+    try:
+        lbs = [int(x) for x in ids.split(",") if x.strip()][:200]
+    except ValueError:
+        raise HTTPException(400, "Invalid logbook list")
+    if not lbs:
+        return []
+    cols, _ = column_meta(db, user, lbs)
+    return [{"name": c["name"], "type": c["type"], "filled": c["filled"]} for c in cols]
 
 
 def search_data(db, user, b: SearchIn):
@@ -330,6 +384,8 @@ def analyze_data(db, user, b: AnalyzeIn):
 
 
 # ---------------------------------------------------------------- ask a question in plain language
+UNRELATED = "This question is not related to the selected logbook data. Please ask a relevant question."
+INSUFFICIENT = "Insufficient data."
 class AskIn(BaseModel):
     question: str
     logbook_ids: list[int]
@@ -344,7 +400,7 @@ def fmt(v):
 
 def column_meta(db, user, ids: list[int]):
     """Columns (with type and category values) found in the selected logbooks, read under the user's own access."""
-    f = Filters(logbook_ids=ids); p: dict = {}
+    f = Filters(logbook_ids=ids, include_empty_rows=True); p: dict = {}   # columns are known from the headers even before anything is typed in them
     w = " AND ".join(where_sql(user, f, p))
     rows = run(db, f"""SELECT v.column_name_norm AS norm, MIN(v.column_name) AS name, MIN(v.column_position) AS pos,
         COUNT(*) FILTER (WHERE btrim(coalesce(v.value, '')) <> '') AS filled,
@@ -414,22 +470,35 @@ def ask(body: AskIn, user: User = Depends(current_user), db: Session = Depends(g
         raise HTTPException(400, "Select at most 200 logbooks")
     # authorisation: every selected logbook must be readable by this user (same rule as everywhere else)
     p: dict = {"ids": ids}
-    ok = {r["id"]: r["template_id"] for r in run(db, f"SELECT DISTINCT v.logbook_id AS id, v.template_id FROM logbook_cells v WHERE {access_sql(user, p)} AND v.logbook_id = ANY(:ids)", p)}
+    ok = {r["id"]: r["template_id"] for r in run(db, f"SELECT v.logbook_id AS id, v.template_id {LOGBOOKS} WHERE {access_sql(user, p)} AND v.logbook_id = ANY(:ids)", p)}
     if set(ids) - set(ok):
         raise HTTPException(403, "You do not have permission to analyse one or more of the selected logbooks")
     if body.template_id and any(t != body.template_id for t in ok.values()):
         raise HTTPException(400, "The selected logbooks do not all use the chosen template")
 
     cols, tables = column_meta(db, user, ids)
-    if not cols:
-        return {"question": question, "found": False, "chips": [], "kpis": [], "tables": [], "chart": None, "records": None, "sources": [],
-                "answer": None, "message": "The selected logbooks have no data entered yet."}
-    plan = interpret(question, cols, tables)
+    context = [r["t"] for r in run(db, "SELECT l.title AS t FROM logbooks l WHERE l.id = ANY(:ids) UNION SELECT tp.name FROM logbooks l JOIN templates tp ON tp.id = l.template_id WHERE l.id = ANY(:ids)", {"ids": ids}) if r["t"]]
+    plan = interpret(question, cols, tables, context)
+    names = ", ".join(c["name"] for c in cols[:12])
+    base = {"question": question, "found": False, "chips": [], "kpis": [], "tables": [], "chart": None, "records": None, "sources": [], "answer": None}
+    empty = not any(c["filled"] for c in cols)
+    if not plan["related"]:   # nothing in the question points at the selected logbooks: no guessing
+        if plan["measure"]:
+            why = "The selected logbooks have no data entered yet." if empty else f"No column, value or table of the selected logbooks matches what you asked. Columns: {names or 'none'}."
+            return {**base, "message": f"{INSUFFICIENT} {why}"}
+        return {**base, "message": UNRELATED}
+    if empty:
+        return {**base, "message": f"{INSUFFICIENT} The selected logbooks have no data entered yet."}
+    named = [c for c in cols if c["name"] in plan["named"]]
+    if plan["measure"] and plan["intent"] not in ("count", "summary") and not named and not plan["conditions"] and not plan["table"] and not plan["text"]:
+        return {**base, "message": f"{INSUFFICIENT} No column of the selected logbooks matches what you asked to calculate or compare. Columns: {names}."}
+    if plan["measure"] and named and not any(c["filled"] for c in named):
+        return {**base, "message": f"{INSUFFICIENT} {', '.join(c['name'] for c in named)} {'has' if len(named) == 1 else 'have'} no values entered in the selected logbooks."}
     out = {"question": question, "intent": plan["intent"], "found": True, "answer": None, "message": None,
            "chips": [], "kpis": [], "tables": [], "chart": None, "records": None, "sources": []}
-    names = ", ".join(c["name"] for c in cols[:12])
     if plan["problem"]:
-        out.update(found=False, message=f'{plan["problem"]} Columns in the selected logbooks: {names}.')
+        unavailable = plan["problem"].startswith("I could not tell which numbers")
+        out.update(found=False, message=(f'{INSUFFICIENT} No numeric column of the selected logbooks matches what you asked to calculate.' if unavailable else plan["problem"]) + f' Columns in the selected logbooks: {names}.')
         return out
 
     conds = [Cond(**c) for c in plan["conditions"]]
@@ -446,7 +515,7 @@ def ask(body: AskIn, user: User = Depends(current_user), db: Session = Depends(g
     if plan["num_cols"] and plan["intent"] in ("aggregate", "group"):
         out["chips"].append({"label": "Measure", "value": ", ".join(plan["num_cols"])})
     out["sources"] = sources_of(db, user, f)
-    nothing = lambda: out.update(found=False, message="No matching data was found in the selected logbooks. Try removing a filter or selecting more logbooks.")  # noqa: E731
+    nothing = lambda: out.update(found=False, message=f"{INSUFFICIENT} No matching data was found in the selected logbooks. Try removing a filter or selecting more logbooks.")  # noqa: E731
     intent, grp = plan["intent"], plan["group"]
 
     if intent == "summary":
@@ -522,11 +591,11 @@ def ask(body: AskIn, user: User = Depends(current_user), db: Session = Depends(g
         out["chips"].append({"label": "Grouped by", "value": label}) if label else None
         res = analyze_data(db, user, a)
         series = res["series"]
-        if intent == "aggregate" or by == "none":
+        if intent == "aggregate" or by == "none" or all(len(s["groups"]) <= 1 for s in series):
             for s in series:
                 o = s["overall"]
                 if not o["numeric_count"]:
-                    out["found"], out["message"] = False, f'"{s["column"]}" has no numeric values in the matching rows.'; return out
+                    out["found"], out["message"] = False, f'{INSUFFICIENT} "{s["column"]}" has no numeric values in the matching rows.'; return out
             parts = []
             for s in series:
                 o = s["overall"]; key, word = METRIC[agg]
@@ -553,7 +622,7 @@ def ask(body: AskIn, user: User = Depends(current_user), db: Session = Depends(g
         key, word = METRIC[agg]
         series = [s for s in series if s["overall"]["numeric_count"]]
         if not series:
-            out["found"], out["message"] = False, "There are no numeric values to compare in the matching rows."; return out
+            out["found"], out["message"] = False, f"{INSUFFICIENT} There are no numeric values to compare in the matching rows."; return out
         head = label.split(" (")[0].capitalize()
         labels = list(dict.fromkeys(g["label"] for s in series for g in s["groups"]))
         if by == "column":  # largest first reads better for categories
